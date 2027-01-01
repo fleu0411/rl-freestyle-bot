@@ -348,6 +348,12 @@ int main(int argc, char* argv[]) {
         const char* nc = std::getenv("FROZEN_NEXTO_CHANCE");
         Freestyle::InstallExternalOpponentHooks();
         if (nx && *nx) Freestyle::LoadExternalNexto(nx, nc ? std::stof(nc) : 0.18f);
+        try {
+            Freestyle::LoadAdditionalExternalOpponents();
+        } catch (const std::exception& e) {
+            std::cerr << "[ExternalOpponent] Failed to load additional opponents: " << e.what() << "\n";
+            std::exit(1);
+        }
     }
     auto* learner = new Learner(EnvCreateFunc, lcfg, StepCallback);
     g_stats.cumulative_timesteps.store((int64_t)learner->totalTimesteps, std::memory_order_relaxed);
