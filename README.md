@@ -49,6 +49,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 -Silent -RlPath "D
 ```
 
 ### Watching Your Bot in RLBot v5
+
+The quickest way to play is to double-click **Play vs Bot.bat**. It starts Steam if needed, downloads the official RLBot v5 server if missing, and starts the offline 1v1 defined in **match.toml** using Steam Rocket League. Training keeps running at Normal priority during the match. To play using the RLBot GUI instead:
+
 1. Open **RLBotGUI (RLBot v5)**.
 2. Click **Add Bot Folder** and select the `rlbot_bot/` folder inside this project.
 3. Add **FreestyleRL** to an offline 1v1 match and click **Start Match**.
