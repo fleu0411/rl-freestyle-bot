@@ -114,13 +114,19 @@ space_awareness:
 # ============================================================================
 rewards:
   # Core 1v1 & Potential Shaping
-  goal: 100.0                     # +100 goal scored / -100 conceded (zero-sum)
+  goal: 130.0                    # +130 goal scored / -130 conceded (zero-sum)
   goal_potential: 6.0             # Potential-based goal-view solid angle shaping (non-farmable)
   vel_ball_to_goal: 2.0           # Ball velocity toward opponent net
-  contact_quality: 16.0           # Strong purposeful touches toward net (soft wheel touches discounted)
+  contact_quality: 12.0           # Strong purposeful touches toward net (soft wheel touches discounted)
   speed_toward_ball: 0.35         # Moving toward ball when contesting/attacking
   face_ball: 0.08                 # Small nose-toward-ball alignment within 3000 uu
-  possession_carry: 2.5           # Controlled ground/roof carry moving toward opponent net
+  possession_carry: 1.25          # Generic close-control ground pushing toward opponent net
+  roof_dribble: 4.0               # Sustained ball balance on hood/roof while advancing toward opponent net (capped)
+  kickoff: 25.0                   # Once per kickoff: fast first touch and winning the first contest
+
+  # Contact-gated shooting and defense
+  shot_on_target: 30.0            # Hard touch that sends ball on a trajectory into opponent goal (deduplicated)
+  defensive_clear: 24.0           # Own-half touch clearing an incoming threat; extra for on-target saves
 
   # Economy, Physical & Defense
   boost_economy: 1.0              # Boost pickup + small reserve minus waste

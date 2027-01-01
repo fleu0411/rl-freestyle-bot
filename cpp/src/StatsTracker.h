@@ -68,10 +68,13 @@ struct StatsTracker {
     std::atomic<int64_t> goals{0};
     std::atomic<int64_t> ball_touches{0};
     std::atomic<int64_t> ground_dribbles{0};
+    std::atomic<int64_t> roof_dribbles{0};
+    std::atomic<int64_t> roof_dribble_steps{0};
+    std::atomic<int64_t> ground_pushes{0};
     std::atomic<int64_t> flicks{0};
     std::atomic<int64_t> saves_clears{0};
     std::atomic<double> current_lr{0.0002};
-    static constexpr int kRewardShareTerms = 20;
+    static constexpr int kRewardShareTerms = 24;
     std::atomic<double> reward_abs_sum[kRewardShareTerms] = {};
     int64_t prev_ball_touches = 0;
     int64_t prev_empty_wall_jump = 0;
@@ -168,6 +171,9 @@ struct StatsTracker {
                 freestyle_goal.store(e.value("freestyle_goal", 0LL));
                 ball_touches.store(e.value("ball_touches", 0LL));
                 ground_dribbles.store(e.value("ground_dribbles", 0LL));
+                roof_dribbles.store(e.value("roof_dribbles", 0LL));
+                roof_dribble_steps.store(e.value("roof_dribble_steps", 0LL));
+                ground_pushes.store(e.value("ground_pushes", 0LL));
                 flicks.store(e.value("flicks", 0LL));
                 saves_clears.store(e.value("saves_clears", 0LL));
             }
@@ -247,7 +253,8 @@ struct StatsTracker {
             "speed_toward_ball", "face_ball", "possession_carry", "boost_economy",
             "demo_attack", "shadow_defense", "recover_1v1", "aerial_touch",
             "air_dribble", "flip_reset_gated", "flick", "pressure_flick",
-            "musty_flick", "wall_pop_setup", "chain_dash_progress", "empty_wall_jump"
+            "musty_flick", "wall_pop_setup", "chain_dash_progress", "empty_wall_jump",
+            "shot_on_target", "defensive_clear", "kickoff", "roof_dribble"
         };
         double term_vals[kRewardShareTerms];
         double total_abs = 0.0;
@@ -337,6 +344,9 @@ struct StatsTracker {
                 {"freestyle_goal", freestyle_goal.load(std::memory_order_relaxed)},
                 {"ball_touches", ball_touches.load(std::memory_order_relaxed)},
                 {"ground_dribbles", ground_dribbles.load(std::memory_order_relaxed)},
+                {"roof_dribbles", roof_dribbles.load(std::memory_order_relaxed)},
+                {"roof_dribble_steps", roof_dribble_steps.load(std::memory_order_relaxed)},
+                {"ground_pushes", ground_pushes.load(std::memory_order_relaxed)},
                 {"flicks", flicks.load(std::memory_order_relaxed)},
                 {"saves_clears", saves_clears.load(std::memory_order_relaxed)},
             }},

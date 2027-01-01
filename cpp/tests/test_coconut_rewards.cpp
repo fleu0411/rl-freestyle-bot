@@ -173,7 +173,8 @@ static void TestFlickPressureFlickWallPopAndShadow() {
     Player o = MakeCar(2, Team::ORANGE, {0, 1400, 17}, {0, -600, 0}, {0, -1, 0});
     sys.Reset(MakeState({0, 510, 155}, {0, 900, 0}, {b, o}));
     auto rCarry = sys.ComputeDetailed(MakeState({0, 520, 155}, {0, 920, 0}, {b, o}), false);
-    CHECK(rCarry.weighted_terms[0][(int)CoconutTerm::PossessionCarry] > 0.0f, "Ground carry pays possession_carry");
+    CHECK(rCarry.weighted_terms[0][(int)CoconutTerm::PossessionCarry] == 0.0f
+          && rCarry.weighted_terms[0][(int)CoconutTerm::RoofDribble] == 0.0f, "Brief roof contact does not yet pay a carry reward");
 
     Player bf = MakeCar(1, Team::BLUE, {0, 580, 40}, {0, 950, 120});
     bf.isOnGround = false; bf.isFlipping = true; bf.hasFlipped = true; bf.ballTouchedStep = true;
@@ -196,12 +197,262 @@ static void TestFlickPressureFlickWallPopAndShadow() {
     CHECK(st.reward_abs_sum[(int)CoconutTerm::ContactQuality].load() > 49.0, "StatsTracker records reward shares");
 }
 
+static void TestShotsAndDefensiveClears() {
+    KitConfig cfg;
+    cfg.LoadFromYaml("config.yaml");
+    ZeroSumSoccerRewardSystem sys(cfg);
+    const int shot = (int)CoconutTerm::ShotOnTarget;
+    const int def = (int)CoconutTerm::DefensiveClear;
+
+    Player b = MakeCar(1, Team::BLUE, {0, 2800, 17}, {0, 1400, 0});
+    Player o = MakeCar(2, Team::ORANGE, {2000, 1000, 17}, {0, 0, 0}, {0, -1, 0});
+    Player bt = b; bt.ballTouchedStep = true;
+    Player ot = o; ot.ballTouchedStep = true;
+
+    auto shotCase = [&](Player shooter, Vec bp, Vec before, Vec after) {
+        sys.Reset(MakeState(bp, before, {b, o}));
+        return sys.ComputeDetailed(MakeState(bp, after, {shooter, o}), false);
+    };
+
+    auto hard = shotCase(bt, {0, 3000, 150}, {0, 500, 0}, {0, 2200, 350});
+    CHECK(hard.weighted_terms[0][shot] > 0.0f, "Hard touch sending ball into opponent goal pays shot_on_target");
+    CHECK(std::fabs(hard.total[0] + hard.total[1]) < 1e-3f, "Shot reward remains zero-sum");
+
+    auto repeat = sys.ComputeDetailed(MakeState({0, 3150, 160}, {0, 2700, 330}, {bt, o}), false);
+    CHECK(repeat.weighted_terms[0][shot] == 0.0f, "Repeated contact on the same shot does not pay again");
+    for (int i = 0; i < 35; ++i)
+        sys.ComputeDetailed(MakeState({0, 3150, 150}, {0, 2200, 300}, {b, o}), false);
+    auto lateRepeat = sys.ComputeDetailed(MakeState({0, 3200, 150}, {0, 3100, 300}, {bt, o}), false);
+    CHECK(lateRepeat.weighted_terms[0][shot] == 0.0f, "Same ongoing shot stays locked after cooldown");
+
+    CHECK(shotCase(b, {0, 3000, 150}, {0, 500, 0}, {0, 2200, 350}).weighted_terms[0][shot] == 0.0f,
+          "Ball moving toward goal without contact pays no shot reward");
+    CHECK(shotCase(bt, {0, 3000, 150}, {0, 0, 0}, {0, 800, 100}).weighted_terms[0][shot] == 0.0f,
+          "Slow touch pays no shot reward");
+    CHECK(shotCase(bt, {0, 3000, 150}, {0, 0, 0}, {1800, 2200, 350}).weighted_terms[0][shot] == 0.0f,
+          "Hard touch wide of goal pays no shot reward");
+    CHECK(shotCase(bt, {0, 3000, 150}, {0, 0, 0}, {0, 1600, 1600}).weighted_terms[0][shot] == 0.0f,
+          "Hard touch over the crossbar pays no shot reward");
+    CHECK(shotCase(bt, {0, 3000, 150}, {0, 2100, 350}, {0, 2200, 350}).weighted_terms[0][shot] == 0.0f,
+          "Touch that barely changes an existing shot pays no shot reward");
+    CHECK(IsBallOnTarget({0, 3000, 300}, {0, 1800, -500}, Team::BLUE),
+          "Ball bouncing along the floor can still be on target");
+    CHECK(IsBallOnTarget({0, 4500, 93.15f}, {0, 1800, 0}, Team::BLUE),
+          "Rolling ball toward center of goal is on target");
+
+    sys.Reset(MakeState({0, -3000, 150}, {0, -500, 0}, {b, o}));
+    auto orangeShot = sys.ComputeDetailed(MakeState({0, -3000, 150}, {0, -2200, 350}, {b, ot}), false);
+    CHECK(orangeShot.weighted_terms[1][shot] > 0.0f && orangeShot.weighted_terms[0][shot] == 0.0f,
+          "Orange hard shot toward Blue goal pays Orange");
+    CHECK(std::fabs(orangeShot.weighted_terms[1][shot] - hard.weighted_terms[0][shot]) < 1e-3f,
+          "Shot reward is symmetric for both teams");
+
+    // Orange shoots; Blue saves the on-target ball.
+    sys.Reset(MakeState({0, -3500, 150}, {0, 0, 0}, {b, o}));
+    sys.ComputeDetailed(MakeState({0, -3500, 150}, {0, -2000, 300}, {b, ot}), false);
+    auto save = sys.ComputeDetailed(MakeState({0, -3700, 170}, {0, 1200, 200}, {bt, o}), false);
+    CHECK(save.weighted_terms[0][def] > 0.0f, "Saving an on-target shot pays defensive_clear");
+    CHECK(std::fabs(save.total[0] + save.total[1]) < 1e-3f, "Defensive reward remains zero-sum");
+
+    sys.Reset(MakeState({1800, -3500, 150}, {0, -2000, 300}, {b, o}));
+    auto clear = sys.ComputeDetailed(MakeState({1800, -3700, 170}, {0, 1200, 200}, {bt, o}), false);
+    CHECK(clear.weighted_terms[0][def] > 0.0f, "Clearing an incoming ball in own half pays defensive_clear");
+    CHECK(save.weighted_terms[0][def] > clear.weighted_terms[0][def], "On-target save pays more than a regular clear");
+
+    for (int i = 0; i < 35; ++i)
+        sys.ComputeDetailed(MakeState({1800, -3500, 150}, {0, -2000, 300}, {b, o}), false);
+    auto repeatClear = sys.ComputeDetailed(MakeState({1800, -3700, 170}, {0, 1200, 200}, {bt, o}), false);
+    CHECK(repeatClear.weighted_terms[0][def] == 0.0f, "Defense does not pay repeatedly without a new opponent play");
+
+    sys.Reset(MakeState({0, -3500, 150}, {0, -2000, 300}, {b, o}));
+    auto noTouch = sys.ComputeDetailed(MakeState({0, -3700, 170}, {0, 1200, 200}, {b, o}), false);
+    CHECK(noTouch.weighted_terms[0][def] == 0.0f, "Defensive positioning or rebound without contact pays nothing");
+
+    sys.Reset(MakeState({0, -3000, 150}, {0, 0, 0}, {b, o}));
+    sys.ComputeDetailed(MakeState({0, -3000, 150}, {1500, -1500, 300}, {bt, o}), false);
+    auto selfClear = sys.ComputeDetailed(MakeState({1800, -3300, 170}, {0, 1200, 200}, {bt, o}), false);
+    CHECK(selfClear.weighted_terms[0][def] == 0.0f, "Clearing a self-created threat pays nothing");
+
+    sys.Reset(MakeState({0, 3500, 150}, {0, 2000, 300}, {b, o}));
+    auto orangeSave = sys.ComputeDetailed(MakeState({0, 3700, 170}, {0, -1200, 200}, {b, ot}), false);
+    CHECK(orangeSave.weighted_terms[1][def] > 0.0f && orangeSave.weighted_terms[0][def] == 0.0f,
+          "Orange saving a shot on its own goal pays Orange");
+
+    StatsTracker tracker;
+    ZeroSumSoccerRewardSystem tracked(cfg, &tracker);
+    tracked.Reset(MakeState({0, -3500, 150}, {0, -2000, 300}, {b, o}));
+    tracked.ComputeDetailed(MakeState({0, -3700, 170}, {0, 1200, 200}, {bt, o}), false);
+    CHECK(tracker.saves_clears.load() == 1, "Defensive clear increments saves_clears counter");
+}
+
+static void TestKickoffRewards() {
+    KitConfig cfg;
+    cfg.LoadFromYaml("config.yaml");
+    ArenaEpisodeMeta meta;
+    meta.scenario = ScenarioKind::Kickoff;
+    ZeroSumSoccerRewardSystem sys(cfg, nullptr, &meta);
+    const int k = (int)CoconutTerm::Kickoff;
+
+    Player b = MakeCar(1, Team::BLUE, {0, -3000, 17}, {0, 0, 0});
+    Player o = MakeCar(2, Team::ORANGE, {0, 3000, 17}, {0, 0, 0}, {0, -1, 0});
+    Player bt = b; bt.ballTouchedStep = true;
+    Player ot = o; ot.ballTouchedStep = true;
+    const GameState initial = MakeState({0, 0, 93}, {0, 0, 0}, {b, o});
+
+    auto run = [&](int waitSteps, Player blue, Player orange, float resultY, float resultV,
+                   float& firstBlue, float& firstOrange) {
+        sys.Reset(initial);
+        float sumB = 0.0f, sumO = 0.0f;
+        for (int i = 0; i < waitSteps; ++i) {
+            auto r = sys.ComputeDetailed(initial, false);
+            CHECK(r.weighted_terms[0][k] == 0.0f && r.weighted_terms[1][k] == 0.0f,
+                  "No kickoff reward before the first touch");
+        }
+        auto first = sys.ComputeDetailed(MakeState({0, 0, 93}, {0, resultV, 0}, {blue, orange}), false);
+        firstBlue = first.weighted_terms[0][k];
+        firstOrange = first.weighted_terms[1][k];
+        CHECK(std::fabs(first.total[0] + first.total[1]) < 1e-3f, "First kickoff touch is zero-sum");
+
+        float outcomeB = 0.0f, outcomeO = 0.0f;
+        for (int i = 0; i < 8; ++i) {
+            auto r = sys.ComputeDetailed(MakeState({0, resultY, 93}, {0, resultV, 0}, {b, o}), false);
+            outcomeB += r.weighted_terms[0][k];
+            outcomeO += r.weighted_terms[1][k];
+            CHECK(std::fabs(r.total[0] + r.total[1]) < 1e-3f, "Kickoff outcome is zero-sum");
+        }
+        for (int i = 0; i < 5; ++i) {
+            auto r = sys.ComputeDetailed(MakeState({0, resultY, 93}, {0, resultV, 0}, {bt, o}), false);
+            CHECK(r.weighted_terms[0][k] == 0.0f && r.weighted_terms[1][k] == 0.0f,
+                  "Kickoff reward is not paid again later in the same episode");
+        }
+        sumB = firstBlue + outcomeB;
+        sumO = firstOrange + outcomeO;
+        return std::vector<float>{sumB, sumO};
+    };
+
+    float fb, fo;
+    auto fast = run(27, bt, o, 500, 1400, fb, fo);
+    const float fastFirst = fb;
+    CHECK(fb > 0.0f && fo == 0.0f, "Blue first touch on kickoff pays Blue");
+    CHECK(fast[0] > fb && fast[1] == 0.0f, "Winning kickoff into opponent half pays additional reward");
+
+    run(50, bt, o, 500, 1400, fb, fo);
+    CHECK(fastFirst > fb && fb > 0.0f, "Faster kickoff first touch pays more than a slow one");
+
+    auto orange = run(27, b, ot, -500, -1400, fb, fo);
+    CHECK(orange[1] > fo && orange[0] == 0.0f, "Orange wins a mirrored kickoff");
+    CHECK(std::fabs(orange[1] - fast[0]) < 1e-3f, "Kickoff reward is symmetric for both teams");
+
+    auto lost = run(27, bt, o, -500, -1400, fb, fo);
+    const float lostFirst = fb;
+    CHECK(lost[0] == lostFirst && lost[1] > 0.0f, "Kickoff winner is determined by where the ball goes");
+
+    run(27, bt, ot, 0, 0, fb, fo);
+    CHECK(fb > 0.0f && std::fabs(fb - fo) < 1e-3f, "Simultaneous symmetric kickoff contact is a tie");
+
+    meta.scenario = ScenarioKind::GroundDribbleRecovery;
+    auto drill = run(27, bt, o, 500, 1400, fb, fo);
+    CHECK(drill[0] == 0.0f && drill[1] == 0.0f, "Non-kickoff drills pay no kickoff reward");
+
+    meta.scenario = ScenarioKind::Kickoff;
+    sys.Reset(initial);
+    Player flip = b;
+    flip.isFlipping = true; flip.hasFlipped = true; flip.isOnGround = false;
+    auto noBall = sys.ComputeDetailed(MakeState({0, 0, 93}, {0, 0, 0}, {flip, o}), false);
+    CHECK(noBall.weighted_terms[0][k] == 0.0f, "Flipping during kickoff without touching ball pays nothing");
+    auto resetFirst = sys.ComputeDetailed(MakeState({0, 0, 93}, {0, 1000, 0}, {bt, o}), false);
+    CHECK(resetFirst.weighted_terms[0][k] > 0.0f, "New kickoff episode enables kickoff reward again");
+}
+
+static void TestSustainedRoofDribble() {
+    KitConfig cfg;
+    cfg.LoadFromYaml("config.yaml");
+    StatsTracker tracker;
+    ZeroSumSoccerRewardSystem sys(cfg, &tracker);
+    const int roof = (int)CoconutTerm::RoofDribble;
+    const int push = (int)CoconutTerm::PossessionCarry;
+
+    auto simulate = [&](Team team, float forwardOffset, float ballZ, float relativeSpeed,
+                        float direction, int steps, bool reverseLater = false) {
+        const float d = (team == Team::BLUE) ? 1.0f : -1.0f;
+        Player b = MakeCar(1, Team::BLUE, {3000, 0, 17}, {0, 0, 0});
+        Player o = MakeCar(2, Team::ORANGE, {3000, 1000, 17}, {0, 0, 0}, {0, -1, 0});
+        Player& actor = (team == Team::BLUE) ? b : o;
+        actor.pos = {0, 0, 17};
+        actor = MakeCar(actor.carId, team, {0, 0, 17}, {0, d * 900 * direction, 0}, {0, d, 0});
+        sys.Reset(MakeState({0, d * forwardOffset, ballZ}, {0, d * (900 * direction + relativeSpeed), 0}, {b, o}));
+        std::vector<float> rewards;
+        for (int i = 1; i <= steps; ++i) {
+            float sign = (reverseLater && i > 12) ? -1.0f : 1.0f;
+            float y;
+            if (!reverseLater || i <= 12) y = d * direction * 60.0f * i;
+            else {
+                // Return toward the starting point, then retrace the same forward path.
+                int j = i - 12;
+                y = d * (720.0f + (j <= 6 ? -60.0f * j : -360.0f + 60.0f * (j - 6)));
+                sign = j <= 6 ? -1.0f : 1.0f;
+            }
+            actor.pos = {0, y, 17};
+            actor.vel = {0, d * direction * sign * 900.0f, 0};
+            actor.ballTouchedStep = true;
+            Vec bp{0, y + d * forwardOffset, ballZ};
+            Vec bv{0, actor.vel.y + d * relativeSpeed, 0};
+            auto r = sys.ComputeDetailed(MakeState(bp, bv, {b, o}), false);
+            const int idx = (team == Team::BLUE) ? 0 : 1;
+            rewards.push_back(r.weighted_terms[idx][roof]);
+            CHECK(std::fabs(r.total[0] + r.total[1]) < 1e-3f, "Roof dribble reward remains zero-sum");
+            if (r.weighted_terms[idx][roof] > 0.0f)
+                CHECK(r.weighted_terms[idx][push] == 0.0f, "Roof dribble does not double-pay generic possession");
+        }
+        return rewards;
+    };
+    auto sum = [](const std::vector<float>& v) {
+        float s = 0.0f;
+        for (float x : v) s += x;
+        return s;
+    };
+
+    auto blue = simulate(Team::BLUE, 20, 150, 0, 1, 12);
+    float early = 0.0f;
+    for (int i = 0; i < 5; ++i) early += blue[i];
+    CHECK(early == 0.0f, "Roof dribble must be sustained before paying");
+    CHECK(blue[5] > 0.0f && blue.back() > 0.0f, "Sustained roof dribble toward opponent net pays");
+    CHECK(tracker.roof_dribbles.load() == 1, "Sustained roof dribble counted once");
+    CHECK(tracker.roof_dribble_steps.load() == 7, "Sustained roof dribble steps are tracked");
+
+    auto orange = simulate(Team::ORANGE, 20, 150, 0, 1, 12);
+    CHECK(std::fabs(sum(orange) - sum(blue)) < 1e-3f, "Roof dribble is symmetric for Orange");
+
+    const int64_t beforeRoof = tracker.roof_dribbles.load();
+    const int64_t beforePush = tracker.ground_pushes.load();
+    auto groundPush = simulate(Team::BLUE, 150, 93, 0, 1, 12);
+    CHECK(sum(groundPush) == 0.0f, "Pushing ball along the ground is not a roof dribble");
+    CHECK(tracker.roof_dribbles.load() == beforeRoof && tracker.ground_pushes.load() > beforePush,
+          "Ground pushes and roof dribbles have separate counters");
+
+    CHECK(sum(simulate(Team::BLUE, 140, 140, 0, 1, 12)) == 0.0f, "Ball in front of the car is not a roof dribble");
+    CHECK(sum(simulate(Team::BLUE, 20, 260, 0, 1, 12)) == 0.0f, "Ball too high above car is not a roof dribble");
+    CHECK(sum(simulate(Team::BLUE, 20, 150, 500, 1, 12)) == 0.0f, "High relative velocity is not a roof dribble");
+    CHECK(sum(simulate(Team::BLUE, 20, 150, 0, -1, 12)) == 0.0f, "Roof carry away from opponent net pays nothing");
+
+    auto longCarry = simulate(Team::BLUE, 20, 150, 0, 1, 65);
+    CHECK(longCarry.back() == 0.0f && sum(longCarry) > 0.0f, "Roof dribble payout is capped per episode");
+
+    auto retrace = simulate(Team::BLUE, 20, 150, 0, 1, 24, true);
+    float retracePay = 0.0f;
+    for (int i = 12; i < 24; ++i) retracePay += retrace[i];
+    CHECK(retracePay == 0.0f, "Retracing a previous roof dribble does not pay again");
+}
+
 int main() {
     TestZeroSumAndGoalPotential();
     TestPlainFlipGetsZeroReward();
     TestWallJumpWithoutBallIsNegativeOrZero();
     TestFlipResetGatedOnlyPaysWhenUsedOnBall();
     TestFlickPressureFlickWallPopAndShadow();
+    TestShotsAndDefensiveClears();
+    TestKickoffRewards();
+    TestSustainedRoofDribble();
     std::cout << "Coconut tests finished: " << g_pass << " passed, " << g_fail << " failed.\n";
     return g_fail == 0 ? 0 : 1;
 }
