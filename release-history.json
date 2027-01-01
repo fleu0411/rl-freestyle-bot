@@ -61,6 +61,7 @@
     "fcc799baa7116cf2d3b30d08df60207cf4e46c238cc70807a2514998dac2d7f9"
   ],
   "rlbot_bot/bot.py": [
+    "91a02704963c440956f39ddb77ae464cc3072badda3cf1f7c06b3b33000025d3",
     "c54fbc6013b890aeef859a0349cc6adcf08cf126b2dfe30fd0081737746b0407"
   ],
   "rlbot_bot/bot.toml": [
@@ -164,6 +165,9 @@
   "tests/test_rewards.py": [
     "18df8c4864689d0ae1fa2cac3afe1d792b47223e6bfb9d3566c4935c021cbc5b",
     "aa8b9416908e553d8e7ebb5c1cb0001e7c3d3230a33c24ae6449ac6382cb033d"
+  ],
+  "tests/test_rlbot_parity.py": [
+    "988f5202075f35d453a8637d7251497076c27ba2eb694becd1765f9601958e69"
   ],
   "tests/test_safe_updates.py": [
     "e3e68a4a88ba6d97bf7270d8ef5762419b05767a81f2222df4f39ef9d376943d",

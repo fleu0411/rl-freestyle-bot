@@ -7,7 +7,6 @@ For OFFLINE RLBot matches only.
 """
 from __future__ import annotations
 
-import math
 import sys
 import time
 from pathlib import Path
@@ -29,90 +28,198 @@ from src.config import load_config, resolve_project_path
 from src.obs_action import build_obs_builder, get_lookup_table
 
 
-def euler_to_quat(pitch: float, yaw: float, roll: float) -> np.ndarray:
-    """Convert RLBot Rotator (pitch, yaw, roll in radians) to quaternion [w, x, y, z]."""
-    cp, sp = math.cos(pitch * 0.5), math.sin(pitch * 0.5)
-    cy, sy = math.cos(yaw * 0.5), math.sin(yaw * 0.5)
-    cr, sr = math.cos(roll * 0.5), math.sin(roll * 0.5)
-    w = cr * cp * cy + sr * sp * sy
-    x = sr * cp * cy - cr * sp * sy
-    y = cr * sp * cy + sr * cp * sy
-    z = cr * cp * sy - sr * sp * cy
-    return np.array([w, x, y, z], dtype=np.float32)
+TICK_TIME = 1.0 / 120.0
+JUMP_GROUND_TICKS = 6
+MIN_BOOST_TIME = 0.1
+POWERSLIDE_RISE_RATE = 5.0
+POWERSLIDE_FALL_RATE = 2.0
 
 
 def _vec3(v: Any) -> np.ndarray:
     return np.array([float(v.x), float(v.y), float(v.z)], dtype=np.float32)
 
 
-def packet_to_game_state(packet: GamePacket) -> GameState:
-    """Convert an RLBot v5 GamePacket into an RLGym v2 GameState."""
-    gs = GameState()
-    gs.tick_count = int(getattr(packet.match_info, "frame_num", 0))
-    gs.goal_scored = False
-    gs.config = GameConfig()
+def _set_rotation_from_rlbot(phys: PhysicsObject, rotation: Any) -> None:
+    """RLBot pitch/yaw/roll use Rocket League's convention, not a standard quaternion."""
+    from rlgym.rocket_league.math import euler_to_rotation
 
-    ball = PhysicsObject()
-    if len(packet.balls) > 0:
-        bp = packet.balls[0].physics
-        ball.position = _vec3(bp.location)
-        ball.linear_velocity = _vec3(bp.velocity)
-        ball.angular_velocity = _vec3(bp.angular_velocity)
-        ball.quaternion = euler_to_quat(float(bp.rotation.pitch), float(bp.rotation.yaw), float(bp.rotation.roll))
-    else:
-        ball.position = np.array([0.0, 0.0, 93.15], dtype=np.float32)
-        ball.linear_velocity = np.zeros(3, dtype=np.float32)
-        ball.angular_velocity = np.zeros(3, dtype=np.float32)
-        ball.quaternion = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    gs.ball = ball
+    pyr = np.array(
+        [float(rotation.pitch), float(rotation.yaw), float(rotation.roll)],
+        dtype=np.float32,
+    )
+    phys.rotation_mtx = euler_to_rotation(pyr)
 
-    # Boost pad timers (34 standard Soccar pads)
-    timers = np.zeros(len(common_values.BOOST_LOCATIONS), dtype=np.float32)
-    n_pads = min(len(packet.boost_pads), len(common_values.BOOST_LOCATIONS))
-    for i in range(n_pads):
-        pad = packet.boost_pads[i]
-        timers[i] = 0.0 if pad.is_active else float(pad.timer)
-    gs.boost_pad_timers = timers
 
-    cars: Dict[int, Car] = {}
-    for idx, p in enumerate(packet.players):
+def rlbot_pad_order() -> np.ndarray:
+    """Map RLBot boost-pad index (sorted by Y, then X) to RLGym BOOST_LOCATIONS index."""
+    locs = np.asarray(common_values.BOOST_LOCATIONS, dtype=np.float32)
+    order = sorted(range(len(locs)), key=lambda i: (float(locs[i, 1]), float(locs[i, 0])))
+    return np.asarray(order, dtype=np.int32)
+
+
+class PacketConverter:
+    """Convert RLBot v5 packets into the GameState training's DefaultObs expects.
+
+    Stateful fields (jump time, boost time, handbrake ramp, air time) follow the
+    official rlgym-compat conversion so orange-side inversion and car flags match.
+    """
+
+    def __init__(self) -> None:
+        self.pad_order = rlbot_pad_order()
+        self._cars: Dict[int, Dict[str, Any]] = {}
+
+    def convert(self, packet: GamePacket) -> GameState:
+        gs = GameState()
+        gs.tick_count = int(getattr(packet.match_info, "frame_num", 0))
+        gs.goal_scored = False
+        gs.config = GameConfig()
+
+        ball = PhysicsObject()
+        if len(packet.balls) > 0:
+            bp = packet.balls[0].physics
+            ball.position = _vec3(bp.location)
+            ball.linear_velocity = _vec3(bp.velocity)
+            ball.angular_velocity = _vec3(bp.angular_velocity)
+            _set_rotation_from_rlbot(ball, bp.rotation)
+        else:
+            ball.position = np.array([0.0, 0.0, 93.15], dtype=np.float32)
+            ball.linear_velocity = np.zeros(3, dtype=np.float32)
+            ball.angular_velocity = np.zeros(3, dtype=np.float32)
+            ball.euler_angles = np.zeros(3, dtype=np.float32)
+        gs.ball = ball
+
+        timers = np.zeros(len(common_values.BOOST_LOCATIONS), dtype=np.float32)
+        n_pads = min(len(packet.boost_pads), len(self.pad_order))
+        for rlbot_idx in range(n_pads):
+            pad = packet.boost_pads[rlbot_idx]
+            timers[int(self.pad_order[rlbot_idx])] = 0.0 if pad.is_active else float(pad.timer)
+        gs.boost_pad_timers = timers
+
+        frame = int(getattr(packet.match_info, "frame_num", 0))
+        cars: Dict[int, Car] = {}
+        seen = set()
+        for idx, p in enumerate(packet.players):
+            seen.add(idx)
+            cars[idx] = self._convert_car(idx, p, frame)
+        for idx in list(self._cars):
+            if idx not in seen:
+                del self._cars[idx]
+        gs.cars = cars
+        return gs
+
+    def _convert_car(self, idx: int, p: Any, frame: int) -> Car:
+        prev = self._cars.get(idx)
+        first = prev is None
+        if first:
+            prev = {
+                "frame": frame,
+                "jump_time": 0.0,
+                "boost_active_time": 0.0,
+                "handbrake": 0.0,
+                "prev_air": int(p.air_state),
+                "is_jumping": False,
+            }
+        ticks_elapsed = 0 if first else max(0, frame - int(prev["frame"]))
+        time_elapsed = TICK_TIME * ticks_elapsed
+
         c = Car()
         c.team_num = int(p.team)
         c.hitbox_type = common_values.OCTANE
         c.ball_touches = 0
         c.bump_victim_id = None
+        demo = float(p.demolished_timeout)
+        c.demo_respawn_timer = 0.0 if demo < 0 else demo
         c.boost_amount = float(p.boost)
-        c.demo_respawn_timer = float(max(0.0, p.demolished_timeout))
-        c.on_ground = (p.air_state == AirState.OnGround)
-        c.is_jumping = (p.air_state == AirState.Jumping)
+        c.supersonic_time = 0.1 if bool(p.is_supersonic) else 0.0
+
+        last = p.last_input
+        jump_held = bool(last.jump) if last is not None else False
+        boost_held = bool(last.boost) if last is not None else False
+        handbrake_held = bool(last.handbrake) if last is not None else False
+        c.is_holding_jump = jump_held
+
+        boost_active_time = float(prev["boost_active_time"])
+        if not first:
+            if boost_active_time > 0:
+                if (not boost_held) and boost_active_time >= MIN_BOOST_TIME:
+                    boost_active_time = 0.0
+                else:
+                    boost_active_time += time_elapsed
+            elif boost_held:
+                boost_active_time = time_elapsed
+        c.boost_active_time = boost_active_time
+
+        handbrake = float(prev["handbrake"])
+        if not first:
+            if handbrake_held:
+                handbrake += POWERSLIDE_RISE_RATE * time_elapsed
+            else:
+                handbrake -= POWERSLIDE_FALL_RATE * time_elapsed
+            handbrake = min(1.0, max(0.0, handbrake))
+        c.handbrake = handbrake
+
         c.has_jumped = bool(p.has_jumped)
         c.has_double_jumped = bool(p.has_double_jumped)
         c.has_flipped = bool(p.has_dodged)
-        c.supersonic_time = 0.1 if bool(p.is_supersonic) else 0.0
-        c.is_holding_jump = bool(p.last_input.jump) if p.last_input is not None else False
-        c.handbrake = 1.0 if (p.last_input is not None and p.last_input.handbrake) else 0.0
-        c.boost_active_time = 0.1 if (p.last_input is not None and p.last_input.boost) else 0.0
-        c.air_time_since_jump = float(max(0.0, p.dodge_elapsed))
-        c.jump_time = 0.0
-        is_dodging = (p.air_state == AirState.Dodging)
-        c.flip_time = float(max(0.0, p.dodge_elapsed)) if is_dodging else 0.0
-        c.is_flipping = is_dodging
-        c.wheels_with_contact = (c.on_ground,) * 4
+        c.flip_time = float(max(0.0, p.dodge_elapsed))
 
+        jump_time = float(prev["jump_time"])
+        is_jumping_prev = bool(prev["is_jumping"])
+        if not first and (c.has_jumped or is_jumping_prev):
+            jump_time += time_elapsed
+
+        air = p.air_state
+        if air == AirState.OnGround:
+            c.on_ground = True
+            c.is_jumping = False
+            air_time = 0.0
+        elif air == AirState.Jumping:
+            if int(prev["prev_air"]) == int(AirState.OnGround):
+                jump_time = 0.0
+            c.on_ground = jump_time <= JUMP_GROUND_TICKS * TICK_TIME
+            c.is_jumping = True
+            air_time = 0.0
+        else:
+            c.on_ground = False
+            c.is_jumping = False
+            air_time = 0.0
+
+        dodge_timeout = float(getattr(p, "dodge_timeout", -1.0))
+        if air != AirState.OnGround and air != AirState.Jumping:
+            if dodge_timeout != -1:
+                air_time = float(common_values.DOUBLEJUMP_MAX_DELAY) - dodge_timeout
+            else:
+                air_time = 0.0
+        if not c.has_jumped or c.is_jumping:
+            air_time = 0.0
+        c.air_time_since_jump = float(max(0.0, air_time))
+        c.jump_time = jump_time
+
+        # is_flipping is derived from has_flipped and flip_time; do not assign it.
         phys = PhysicsObject()
         phys.position = _vec3(p.physics.location)
         phys.linear_velocity = _vec3(p.physics.velocity)
         phys.angular_velocity = _vec3(p.physics.angular_velocity)
-        phys.quaternion = euler_to_quat(
-            float(p.physics.rotation.pitch),
-            float(p.physics.rotation.yaw),
-            float(p.physics.rotation.roll),
-        )
+        _set_rotation_from_rlbot(phys, p.physics.rotation)
         c.physics = phys
-        cars[idx] = c
 
-    gs.cars = cars
-    return gs
+        self._cars[idx] = {
+            "frame": frame,
+            "jump_time": jump_time,
+            "boost_active_time": boost_active_time,
+            "handbrake": handbrake,
+            "prev_air": int(air),
+            "is_jumping": bool(c.is_jumping),
+        }
+        return c
+
+
+_DEFAULT_CONVERTER = PacketConverter()
+
+
+def packet_to_game_state(packet: GamePacket, converter: Optional[PacketConverter] = None) -> GameState:
+    """Convert an RLBot v5 GamePacket into an RLGym v2 GameState."""
+    return (converter or _DEFAULT_CONVERTER).convert(packet)
 
 
 def action_vector_to_controller(action_vec: np.ndarray) -> ControllerState:
@@ -148,6 +255,8 @@ class FreestyleRLBot(Bot):
         self.loaded_ckpt_path: Optional[Path] = None
         self.last_reload_check = 0.0
         self.ticks = self.tick_skip
+        self.last_action_frame: Optional[int] = None
+        self.converter = PacketConverter()
         self.current_controls = ControllerState()
         self._maybe_load_latest_checkpoint(force=True)
 
@@ -179,12 +288,14 @@ class FreestyleRLBot(Bot):
         if self.runner is None or len(packet.balls) == 0 or self.index >= len(packet.players):
             return ControllerState()
 
-        self.ticks += 1
-        if self.ticks < self.tick_skip:
-            return self.current_controls
-        self.ticks = 0
+        frame = int(getattr(packet.match_info, "frame_num", 0))
+        if self.last_action_frame is not None:
+            elapsed = frame - self.last_action_frame
+            if 0 <= elapsed < self.tick_skip:
+                return self.current_controls
+        self.last_action_frame = frame
 
-        gs = packet_to_game_state(packet)
+        gs = packet_to_game_state(packet, self.converter)
         obs = self.obs_builder._build_obs(self.index, gs, {})
         if obs.shape[0] != self.runner.obs_dim:
             # Pad or trim gracefully if playing a different team size than trained on
