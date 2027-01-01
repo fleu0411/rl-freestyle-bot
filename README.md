@@ -89,9 +89,11 @@ If you need to update manually, stop training, download the latest release zip, 
 & "$Kit\.venv\Scripts\python.exe" "C:\Path\To\New\rl-freestyle-bot\scripts\update.py" --yes --root $Kit
 ```
 
-Your existing checkpoints remain compatible with v1.0.1: observations, actions, and the neural network have not changed.
+Your existing checkpoints remain compatible with v1.0.2: observations, actions, and the neural network have not changed.
 
 When upgrading from v1.0.0, an unchanged `wall_takeoff` value of `1.60` is migrated to the new default of `0.60`. A customized value is kept. Detection thresholds are editable under `wall_takeoff_detection` in `config.yaml`.
+
+The updater never installs an older version over a newer one. If everything is already up to date, it leaves running training untouched. It also keeps code files you have modified locally and saves the corresponding new release files in the update_conflicts folder inside data/ for review.
 
 ### Game and mechanic statistics
 

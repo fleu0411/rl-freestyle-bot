@@ -175,6 +175,77 @@ def merge_config(old_text: str, new_text: str) -> str:
     return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True, default_flow_style=False)
 
 
+def _parse_version(value):
+    if value is None:
+        return None
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(value).strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _versions(root: Path) -> list[tuple[int, int, int]]:
+    found = []
+    for name in ("VERSION", "kit_runtime.py"):
+        try:
+            text = (root / name).read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if name == "kit_runtime.py":
+            m = re.search(r"""(?m)^VERSION\s*=\s*['"]([^'"]+)['"]""", text)
+            text = m.group(1) if m else ""
+        v = _parse_version(text)
+        if v:
+            found.append(v)
+    return found
+
+
+def _fmt(v) -> str:
+    return "v" + ".".join(str(x) for x in v)
+
+
+def _normalized(name: str, data: bytes) -> bytes:
+    if PurePosixPath(name).suffix.lower() == ".exe":
+        return data
+    return data.replace(b"\r\n", b"\n")
+
+
+def _same(name: str, a: Path, b: Path) -> bool:
+    return a.is_file() and b.is_file() and _normalized(name, a.read_bytes()) == _normalized(name, b.read_bytes())
+
+
+def _digest(name: str, data: bytes) -> str:
+    return hashlib.sha256(_normalized(name, data)).hexdigest()
+
+
+def _is_downgrade(root: Path, source: Path, tag: str, log=print) -> bool:
+    installed = _versions(root)
+    incoming = _versions(source)
+    tagged = _parse_version(tag)
+    if tagged:
+        incoming.append(tagged)
+    if installed and not incoming:
+        raise RuntimeError("Could not determine the downloaded version. The installed kit was not changed.")
+    if installed and min(incoming) < max(installed):
+        log(f"Installed kit is {_fmt(max(installed))}, which is newer than the update ({_fmt(min(incoming))}). "
+            "Skipping the update; nothing was changed and training was left running.")
+        return True
+    return False
+
+
+def _history(source: Path, root: Path) -> dict | None:
+    history = {}
+    found = False
+    for base in (root, source):
+        path = base / "release-history.json"
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise RuntimeError("The release history is invalid. Nothing was changed.")
+            found = True
+            for name, hashes in data.items():
+                history.setdefault(name, set()).update(hashes)
+    return history if found else None
+
+
 def _atomic_copy(src: Path, dst: Path) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".update-tmp")
@@ -185,16 +256,11 @@ def _atomic_copy(src: Path, dst: Path) -> None:
 def install(root: Path, source: Path, tag: str, log=print, stop: bool = True) -> bool:
     """Install extracted files. Returns True if dependency requirements changed."""
     root = root.resolve()
+    if _is_downgrade(root, source, tag, log=log):
+        return False
     old_cfg = root / "config.yaml"
     new_cfg_text = (source / "config.yaml").read_text(encoding="utf-8-sig")
     merged = merge_config(old_cfg.read_text(encoding="utf-8-sig"), new_cfg_text) if old_cfg.exists() else new_cfg_text
-
-    if stop:
-        rt.stop_training(root, log=log)
-
-    req = root / "requirements.txt"
-    pending = rt.simple_paths(root)["data_dir"] / "update_pending_deps"
-    changed_deps = pending.exists() or not req.exists() or req.read_bytes().replace(b"\r\n", b"\n") != (source / "requirements.txt").read_bytes().replace(b"\r\n", b"\n")
 
     protected = set(PROTECTED)
     for k, p in rt.simple_paths(root).items():
@@ -204,16 +270,43 @@ def install(root: Path, source: Path, tag: str, log=print, stop: bool = True) ->
             except (ValueError, IndexError):
                 pass
 
-    backup = rt.simple_paths(root)["data_dir"] / "update_backups" / time.strftime("%Y%m%d-%H%M%S")
-    backup.mkdir(parents=True, exist_ok=True)
+    history = _history(source, root)
     files: list[tuple[Path, str]] = []
-    for src in sorted(source.rglob("*")):
+    preserved: list[str] = []
+    for src in sorted(source.rglob("*"), key=lambda p: (p == source / "VERSION", str(p))):
         if not src.is_file():
             continue
         rel = src.relative_to(source)
-        if rel.parts[0] in protected:
+        if rel.parts[0] in protected or rel.as_posix() == "config.yaml":
             continue
-        files.append((src, rel.as_posix()))
+        name = rel.as_posix()
+        dst = root / rel
+        if _same(name, src, dst):
+            continue
+        if history is not None and dst.exists() and name not in ("VERSION", "release-history.json"):
+            if _digest(name, dst.read_bytes()) not in history.get(name, set()):
+                preserved.append(name)
+                continue
+        files.append((src, name))
+
+    for name in preserved:
+        log(f"Keeping locally modified file: {name}")
+
+    req = root / "requirements.txt"
+    pending = rt.simple_paths(root)["data_dir"] / "update_pending_deps"
+    incoming_req = req if "requirements.txt" in preserved else source / "requirements.txt"
+    changed_deps = pending.exists() or not req.exists() or req.read_bytes().replace(b"\r\n", b"\n") != incoming_req.read_bytes().replace(b"\r\n", b"\n")
+    cfg_changed = not old_cfg.exists() or old_cfg.read_text(encoding="utf-8-sig") != merged
+
+    if not files and not cfg_changed:
+        log(f"Already up to date with {tag}. No files were changed and training was left running.")
+        return pending.exists()
+
+    if stop:
+        rt.stop_training(root, log=log)
+
+    backup = rt.simple_paths(root)["data_dir"] / "update_backups" / time.strftime("%Y%m%d-%H%M%S")
+    backup.mkdir(parents=True, exist_ok=True)
 
     if old_cfg.exists():
         shutil.copy2(old_cfg, backup / "config.yaml")
@@ -240,11 +333,12 @@ def install(root: Path, source: Path, tag: str, log=print, stop: bool = True) ->
             applied.append((dst, saved))
             _atomic_copy(src, dst)
 
-        saved_cfg = backup / "config.yaml" if old_cfg.exists() else None
-        applied.append((old_cfg, saved_cfg))
-        tmp = root / "config.yaml.update-tmp"
-        tmp.write_text(merged, encoding="utf-8")
-        os.replace(tmp, old_cfg)
+        if cfg_changed:
+            saved_cfg = backup / "config.yaml" if old_cfg.exists() else None
+            applied.append((old_cfg, saved_cfg))
+            tmp = root / "config.yaml.update-tmp"
+            tmp.write_text(merged, encoding="utf-8")
+            os.replace(tmp, old_cfg)
     except Exception:
         log("Update failed while copying files; restoring the previous version.")
         for dst, saved in reversed(applied):
@@ -258,6 +352,14 @@ def install(root: Path, source: Path, tag: str, log=print, stop: bool = True) ->
             except OSError as rollback_error:
                 log(f"Could not restore {dst}: {rollback_error}")
         raise
+
+    for name in preserved:
+        try:
+            _atomic_copy(source / name, rt.simple_paths(root)["data_dir"] / "update_conflicts" / name)
+        except OSError as exc:
+            log(f"Could not save the release copy of {name}: {exc}")
+    if preserved:
+        log("Release copies of locally modified files were saved in the update_conflicts folder inside the data folder.")
 
     if changed_deps:
         pending.parent.mkdir(parents=True, exist_ok=True)
@@ -319,22 +421,26 @@ def main() -> int:
             return 0
     try:
         tag = update(root, log=lambda m: print(m, flush=True), version=args.version, archive=args.archive)
-        print(f"Update complete: {tag}", flush=True)
+        print(f"Update finished: {tag}", flush=True)
+        resume = args.resume
+        if resume and rt.kit_processes(root, include_eval=False):
+            print("Training is already running; leaving it unchanged.", flush=True)
+            resume = False
         if args.reopen:
             exe = root / "FreestyleBot.exe"
             pyw = root / ".venv" / "Scripts" / "pythonw.exe"
             if rt.WINDOWS and exe.exists():
                 cmd = [str(exe)]
-                if args.resume:
+                if resume:
                     cmd.append("--resume")
             elif rt.WINDOWS and pyw.exists():
                 cmd = [str(pyw), str(root / "launcher_gui.py")]
-                if args.resume:
+                if resume:
                     cmd.append("--resume")
             else:
                 cmd = [sys.executable, str(root / "launcher_gui.py")]
             subprocess.Popen(cmd, cwd=str(root), env=rt.env(root))
-        elif args.resume:
+        elif resume:
             if not rt.venv_python(root).exists():
                 raise RuntimeError("Updated, but cannot resume because .venv is missing. Run Setup.")
             p = rt.start_hidden(root, rt.training_args(root, resume=True, dashboard=True), "training.log")

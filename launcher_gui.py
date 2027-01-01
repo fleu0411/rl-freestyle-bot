@@ -262,8 +262,9 @@ def build_app(auto_resume: bool = False):
                                relief="flat", bd=0, font=("Consolas", 9), padx=12, pady=10, wrap="word", state="disabled")
             self.log.pack(fill="both", expand=True, pady=(6, 10))
 
-            tk.Label(outer, text=f"Offline matches only  •  Bots are not allowed in online Rocket League     v{rt.VERSION}",
-                     font=("Segoe UI", 9), fg="#64748b", bg=BG).pack(anchor="w")
+            self.version_label = tk.Label(outer, text=self.version_text(),
+                     font=("Segoe UI", 9), fg="#64748b", bg=BG)
+            self.version_label.pack(anchor="w")
 
             self.write("Ready. Your checkpoints are saved automatically while training.")
             self.log_offsets = {}
@@ -271,6 +272,13 @@ def build_app(auto_resume: bool = False):
             self.after(100, self.refresh)
             if auto_resume:
                 self.after(800, lambda: self.guard(self.resume))
+
+        def version_text(self):
+            try:
+                version = (self.c.root / "VERSION").read_text(encoding="utf-8-sig").strip()
+            except OSError:
+                version = rt.VERSION
+            return f"Offline matches only  •  Bots are not allowed in online Rocket League     v{version or rt.VERSION}"
 
         def guard(self, fn):
             try:
@@ -490,6 +498,7 @@ def build_app(auto_resume: bool = False):
                 self.write(f"{kind.capitalize()} finished." if code == 0 else f"{kind.capitalize()} stopped with exit code {code}. See the logs for details.")
                 if code != 0 and kind == "setup":
                     messagebox.showwarning("Setup", "Setup did not finish. Open the logs to see why, then click Setup to retry.", parent=self)
+            self.version_label.configure(text=self.version_text())
             self.after(1000, self.refresh)
 
         def on_close(self):

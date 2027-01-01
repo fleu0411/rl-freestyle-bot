@@ -92,7 +92,7 @@ def test_silent_update_preserves_local_data(tmp_path):
     make_archive(archive)
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "update.py"), "--yes", "--root", str(root),
-         "--archive", str(archive), "--version", "v1.0.1"],
+         "--archive", str(archive), "--version", "v1.0.2"],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -106,7 +106,7 @@ def test_silent_update_preserves_local_data(tmp_path):
     extracted = tmp_path / "extracted"
     extracted.mkdir()
     source = update.extract(archive.read_bytes(), extracted)
-    assert update.install(root, source, "v1.0.1", log=lambda _: None) is True
+    assert update.install(root, source, "v1.0.2", log=lambda _: None) is True
 
 
 def test_update_rejects_unsafe_archive(tmp_path):
