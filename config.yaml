@@ -118,10 +118,10 @@ rewards:
   goal_potential: 6.0             # Potential-based goal-view solid angle shaping (non-farmable)
   vel_ball_to_goal: 2.0           # Ball velocity toward opponent net
   contact_quality: 12.0           # Strong purposeful touches toward net (soft wheel touches discounted)
-  speed_toward_ball: 0.35         # Moving toward ball when contesting/attacking
+  speed_toward_ball: 0.35         # Moving toward ball when contesting/attacking; adds attacking pace, small hesitation penalty near ball
   face_ball: 0.08                 # Small nose-toward-ball alignment within 3000 uu
-  possession_carry: 1.25          # Generic close-control ground pushing toward opponent net
-  roof_dribble: 4.0               # Sustained ball balance on hood/roof while advancing toward opponent net (capped)
+  possession_carry: 0.45          # Generic close-control ground pushing toward opponent net (reduced so roof carries pay more)
+  roof_dribble: 14.0              # Sustained ball balance on hood/roof while advancing toward opponent net (capped, grows with carry duration)
   kickoff: 25.0                   # Once per kickoff: fast first touch and winning the first contest
 
   # Contact-gated shooting and defense
@@ -129,7 +129,7 @@ rewards:
   defensive_clear: 24.0           # Own-half touch clearing an incoming threat; extra for on-target saves
 
   # Economy, Physical & Defense
-  boost_economy: 1.0              # Boost pickup + small reserve minus waste
+  boost_economy: 1.0              # Boost pickup minus waste far from ball (no hold-boost bonus, no supersonic penalty)
   demo_attack: 6.0                # Victim-gated demos & near-play attacking bumps
   shadow_defense: 16.0            # Full-field potential shaping: get between ball and own net during counters
   recover_1v1: 1.5                # Wheels-down recovery facing play after airborne ball interaction
@@ -138,8 +138,8 @@ rewards:
   aerial_touch: 4.0               # Airborne ball touch scaling with height & air distance
   air_dribble: 3.5                # Touch-gated airborne carry & follow-up touches toward net
   flip_reset_gated: 14.0          # ZERO on obtain; pays ONLY when reset flip is used on ball toward net
-  flick: 5.0                      # Dodge flick off carry launching ball toward net
-  pressure_flick: 6.0             # Extra bonus for flicking over a nearby defender (<1300 uu)
+  flick: 12.0                     # Dodge flick off a real roof carry launching ball toward net (more after longer carry / on target)
+  pressure_flick: 10.0            # Extra bonus for flicking over a nearby defender (<1300 uu)
   musty_flick: 6.0                # Backflip scoop touch launching ball toward net
   wall_pop_setup: 3.0             # Wall ball-touch popping up & infield + follow-up air touch bonus
   chain_dash_progress: 0.8        # Real wave/wall dash ONLY when advancing toward ball (capped 4/ep)

@@ -517,6 +517,93 @@ static void TestFullFieldDefensiveRecovery() {
     }
 }
 
+
+static void TestRoofFlickSpeedAndBoostChanges() {
+    KitConfig cfg;
+    cfg.LoadFromYaml("config.yaml");
+    const int roof = (int)CoconutTerm::RoofDribble;
+    const int flick = (int)CoconutTerm::Flick;
+    const int stb = (int)CoconutTerm::SpeedTowardBall;
+    const int boost = (int)CoconutTerm::BoostEconomy;
+
+    CHECK(std::fabs(cfg.GetWeight("roof_dribble", 0.0f) - 14.0f) < 1e-4f, "roof_dribble weight is 14");
+    CHECK(std::fabs(cfg.GetWeight("possession_carry", 0.0f) - 0.45f) < 1e-4f, "possession_carry weight is 0.45");
+    CHECK(std::fabs(cfg.GetWeight("flick", 0.0f) - 12.0f) < 1e-4f, "flick weight is 12");
+
+    // Longer roof carry pays more per step than the start of the carry.
+    {
+        ZeroSumSoccerRewardSystem sys(cfg);
+        Player b = MakeCar(1, Team::BLUE, {0, 0, 17}, {0, 900, 0});
+        Player o = MakeCar(2, Team::ORANGE, {3000, 3000, 17}, {0, 0, 0}, {0, -1, 0});
+        sys.Reset(MakeState({0, 20, 150}, {0, 900, 0}, {b, o}));
+        float earlyPay = 0.0f, latePay = 0.0f;
+        for (int i = 1; i <= 40; ++i) {
+            float y = 60.0f * i;
+            b.pos = {0, y, 17};
+            auto r = sys.ComputeDetailed(MakeState({0, y + 20, 150}, {0, 900, 0}, {b, o}), false);
+            if (i == 7) earlyPay = r.weighted_terms[0][roof];
+            if (i == 38) latePay = r.weighted_terms[0][roof];
+            CHECK(std::fabs(r.total[0] + r.total[1]) < 1e-3f, "Duration-scaled roof reward stays zero-sum");
+        }
+        CHECK(earlyPay > 0.0f && latePay > earlyPay * 1.8f, "Longer roof carry pays more per step than a short one");
+    }
+
+    // Flat flick off the roof (low vertical ball speed, fast toward goal) pays; needs a roof carry first.
+    auto flatFlick = [&](bool withCarry) {
+        ZeroSumSoccerRewardSystem sys(cfg);
+        Player b = MakeCar(1, Team::BLUE, {0, 500, 17}, {0, 900, 0});
+        Player o = MakeCar(2, Team::ORANGE, {3000, 3500, 17}, {0, 0, 0}, {0, -1, 0});
+        sys.Reset(MakeState({0, 510, 155}, {0, 900, 0}, {b, o}));
+        if (withCarry) {
+            for (int i = 1; i <= 8; ++i) {
+                b.pos = {0, 500 + 60.0f * i, 17};
+                sys.ComputeDetailed(MakeState({0, 520 + 60.0f * i, 155}, {0, 520 + 60.0f * i, 0}, {b, o}), false);
+            }
+        }
+        Player bf = b;
+        bf.isOnGround = false; bf.isFlipping = true; bf.hasFlipped = true; bf.ballTouchedStep = true;
+        auto r = sys.ComputeDetailed(MakeState({bf.pos.x, bf.pos.y + 110, 200}, {0, 1900, 40}, {bf, o}), false);
+        return r.weighted_terms[0][flick];
+    };
+    CHECK(flatFlick(true) > 0.0f, "Flat flick off a roof carry toward goal pays");
+    CHECK(flatFlick(false) == 0.0f, "Flat flick without a preceding roof carry pays nothing");
+
+    // Boost: holding boost gives no bonus; boosting at supersonic speed is not penalized.
+    {
+        ZeroSumSoccerRewardSystem sys(cfg);
+        Player b = MakeCar(1, Team::BLUE, {0, -2000, 17}, {0, 2250, 0});
+        Player o = MakeCar(2, Team::ORANGE, {0, 3000, 17}, {0, 0, 0}, {0, -1, 0});
+        b.boost = 60.0f;
+        sys.Reset(MakeState({0, 0, 93}, {0, 0, 0}, {b, o}));
+        auto hold = sys.ComputeDetailed(MakeState({0, 0, 93}, {0, 0, 0}, {b, o}), false);
+        CHECK(hold.weighted_terms[0][boost] == 0.0f, "Holding boost gives no boost_economy bonus");
+        b.isSupersonic = true;
+        b.lastControls.boost = 1.0f;
+        b.boost = 55.0f;
+        auto sup = sys.ComputeDetailed(MakeState({0, 0, 93}, {0, 0, 0}, {b, o}), false);
+        CHECK(sup.weighted_terms[0][boost] >= 0.0f, "Boosting at supersonic speed is not penalized");
+    }
+
+    // Speed: fast attacking car gets more speed reward than a slow one; slow near ball is penalized.
+    {
+        auto speedTerm = [&](float v, float carY, float ballY, float ballVy) {
+            ZeroSumSoccerRewardSystem sys(cfg);
+            Player b = MakeCar(1, Team::BLUE, {0, carY, 17}, {0, v, 0});
+            Player o = MakeCar(2, Team::ORANGE, {2500, 4000, 17}, {0, 0, 0}, {0, -1, 0});
+            sys.Reset(MakeState({0, ballY, 93}, {0, ballVy, 0}, {b, o}));
+            auto r = sys.ComputeDetailed(MakeState({0, ballY, 93}, {0, ballVy, 0}, {b, o}), false);
+            return r.weighted_terms[0][stb];
+        };
+        float fast = speedTerm(2000.0f, -3000.0f, 0.0f, 0.0f);
+        float mid = speedTerm(1100.0f, -3000.0f, 0.0f, 0.0f);
+        CHECK(fast > mid, "Faster attacking car earns more speed reward");
+        float slowNear = speedTerm(100.0f, -300.0f, 0.0f, 0.0f);
+        CHECK(slowNear < 0.0f, "Sitting slow next to a non-threatening ball is penalized");
+        float slowDefend = speedTerm(100.0f, -1500.0f, -1000.0f, -1500.0f);
+        CHECK(slowDefend >= 0.0f, "No hesitation penalty while the ball threatens our net");
+    }
+}
+
 int main() {
     TestZeroSumAndGoalPotential();
     TestPlainFlipGetsZeroReward();
@@ -527,6 +614,7 @@ int main() {
     TestFullFieldDefensiveRecovery();
     TestKickoffRewards();
     TestSustainedRoofDribble();
+    TestRoofFlickSpeedAndBoostChanges();
     std::cout << "Coconut tests finished: " << g_pass << " passed, " << g_fail << " failed.\n";
     return g_fail == 0 ? 0 : 1;
 }

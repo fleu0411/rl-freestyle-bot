@@ -264,6 +264,9 @@ public:
         int roof_steps = 0;
         int roof_paid_steps = 0;
         float roof_best_progress = -10000.0f;
+        // Last step the ball was balanced on the roof (strict), and how long that carry lasted.
+        int last_roof_bal_step = -999;
+        int roof_carry_len = 0;
     };
 
     std::unordered_map<uint32_t, CarState> cars;
@@ -292,9 +295,9 @@ public:
         w[(int)CoconutTerm::ContactQuality]    = cfg.GetWeight("contact_quality", 12.0f);
         w[(int)CoconutTerm::SpeedTowardBall]   = cfg.GetWeight("speed_toward_ball", 0.35f);
         w[(int)CoconutTerm::FaceBall]          = cfg.GetWeight("face_ball", 0.08f);
-        w[(int)CoconutTerm::PossessionCarry]   = cfg.GetWeight("possession_carry", 1.25f);
+        w[(int)CoconutTerm::PossessionCarry]   = cfg.GetWeight("possession_carry", 0.45f);
         w[(int)CoconutTerm::Kickoff]           = cfg.GetWeight("kickoff", 25.0f);
-        w[(int)CoconutTerm::RoofDribble]       = cfg.GetWeight("roof_dribble", 4.0f);
+        w[(int)CoconutTerm::RoofDribble]       = cfg.GetWeight("roof_dribble", 14.0f);
         w[(int)CoconutTerm::BoostEconomy]      = cfg.GetWeight("boost_economy", 1.0f);
         w[(int)CoconutTerm::DemoAttack]        = cfg.GetWeight("demo_attack", 6.0f);
         w[(int)CoconutTerm::ShadowDefense]     = cfg.GetWeight("shadow_defense", 16.0f);
@@ -302,8 +305,8 @@ public:
         w[(int)CoconutTerm::AerialTouch]       = cfg.GetWeight("aerial_touch", 4.0f);
         w[(int)CoconutTerm::AirDribble]        = cfg.GetWeight("air_dribble", 3.5f);
         w[(int)CoconutTerm::FlipResetGated]    = cfg.GetWeight("flip_reset_gated", 14.0f);
-        w[(int)CoconutTerm::Flick]             = cfg.GetWeight("flick", 5.0f);
-        w[(int)CoconutTerm::PressureFlick]     = cfg.GetWeight("pressure_flick", 6.0f);
+        w[(int)CoconutTerm::Flick]             = cfg.GetWeight("flick", 12.0f);
+        w[(int)CoconutTerm::PressureFlick]     = cfg.GetWeight("pressure_flick", 10.0f);
         w[(int)CoconutTerm::MustyFlick]        = cfg.GetWeight("musty_flick", 6.0f);
         w[(int)CoconutTerm::WallPopSetup]      = cfg.GetWeight("wall_pop_setup", 3.0f);
         w[(int)CoconutTerm::ChainDashProgress] = cfg.GetWeight("chain_dash_progress", 0.8f);
@@ -468,6 +471,27 @@ public:
                 float v_to_ball = vel.Dot(to_ball) / RLGC::CommonValues::CAR_MAX_SPEED;
                 bool ball_threat = (bvel.Dot(to_own) > 250.0f) && (opp_dist_ball + 250.0f < dist_ball);
                 float stb = ball_threat ? (std::max(0.0f, v_to_ball) * 0.25f) : std::max(0.0f, v_to_ball);
+                // Attacking pace: when the ball is not threatening our net and we are not ahead of it,
+                // reward raw speed (ramps from 1000 to 2300 uu/s). Zero while defending, so it
+                // cannot pull the car out of a defensive position.
+                const float pace_dir = (car.team == Team::BLUE) ? 1.0f : -1.0f;
+                const bool ahead_of_ball = (pos.y - bpos.y) * pace_dir > 150.0f;
+                const bool ball_incoming = bvel.Dot(to_own) > 250.0f;
+                if (!ball_threat && !ball_incoming && !ahead_of_ball) {
+                    const float pace = std::clamp((speed - 1000.0f) / 1300.0f, 0.0f, 1.0f);
+                    stb += 0.6f * pace;
+                    // Hesitation: slow (<500 uu/s) while close to a non-threatening ball and not
+                    // carrying it on the roof. Small, and never applied while defending.
+                    const Vec hrel = bpos - pos;
+                    const bool roof_now = floor && car.isOnGround && up.z > 0.85f
+                        && hrel.Dot(fwd) >= -60.0f && hrel.Dot(fwd) <= 85.0f
+                        && std::fabs(hrel.Dot(car.rotMat.right)) <= 65.0f
+                        && (bpos.z - pos.z) >= 108.0f && (bpos.z - pos.z) <= 185.0f
+                        && bpos.z >= 125.0f && SafeNorm(bvel - vel) < 320.0f;
+                    if (dist_ball < 700.0f && speed < 500.0f && floor && !roof_now) {
+                        stb -= 0.5f * (1.0f - speed / 500.0f);
+                    }
+                }
                 wt[(int)CoconutTerm::SpeedTowardBall] = stb * w[(int)CoconutTerm::SpeedTowardBall];
 
                 // 5. Face ball (tiny)
@@ -513,7 +537,7 @@ public:
 
                 if ((close_control || on_roof) && !balanced_on_roof && fwd_prog > 150.0f) {
                     float scale = std::clamp(fwd_prog / 1400.0f, 0.0f, 1.0f);
-                    float mult = on_roof ? 1.35f : 0.75f;
+                    float mult = on_roof ? 1.0f : 0.6f;
                     wt[(int)CoconutTerm::PossessionCarry] = (0.35f + 0.65f * scale) * mult * w[(int)CoconutTerm::PossessionCarry];
                     if (stats) stats->ground_pushes.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -526,6 +550,10 @@ public:
                     && fwd_prog > 300.0f && vel.Dot(to_att) > 250.0f
                     && fwd.y * roof_dir > 0.3f
                     && (bpos.y - prev_ball_pos.y) * roof_dir > 0.0f;
+                if (balanced_on_roof && !state.goalScored) {
+                    s.roof_carry_len = (now - s.last_roof_bal_step <= 2) ? s.roof_carry_len + 1 : 1;
+                    s.last_roof_bal_step = now;
+                }
                 if (roof_advancing) {
                     s.roof_steps++;
                     const int sustain = std::max(1, (int)std::lround(0.40f / dt));
@@ -539,7 +567,11 @@ public:
                             s.roof_best_progress = along;
                             if (s.roof_paid_steps < roof_cap) {
                                 const float scale = std::clamp(fwd_prog / 1400.0f, 0.0f, 1.0f);
-                                wt[(int)CoconutTerm::RoofDribble] = (0.45f + 0.55f * scale)
+                                // Longer carries pay more per step: 1x at the 0.4 s sustain point,
+                                // ramping to 2.5x once the carry has lasted ~2.4 s.
+                                const float held_s = (float)(s.roof_steps - sustain) * dt;
+                                const float dur_mult = 1.0f + 1.5f * std::clamp(held_s / 2.0f, 0.0f, 1.0f);
+                                wt[(int)CoconutTerm::RoofDribble] = (0.45f + 0.55f * scale) * dur_mult
                                     * w[(int)CoconutTerm::RoofDribble];
                                 s.roof_paid_steps++;
                             }
@@ -556,9 +588,10 @@ public:
                 float b_pickup = (b_delta > 0.01f) ? b_delta : 0.0f;
                 bool boosting = (car.lastControls.boost > 0.5f && car.boost > 0.0f);
                 float b_waste = 0.0f;
-                if (boosting && car.isSupersonic && floor) b_waste += 0.25f;
+                // No penalty for boosting at supersonic speed and no reward for holding boost:
+                // both discouraged committing to speed.
                 if (boosting && dist_ball > 1800.0f && vel.Dot(to_ball) < 0.0f) b_waste += 0.20f;
-                float b_keep = 0.05f * std::sqrt(b_now);
+                float b_keep = 0.0f;
                 wt[(int)CoconutTerm::BoostEconomy] = (b_pickup + b_keep - b_waste) * w[(int)CoconutTerm::BoostEconomy];
 
                 // 9. Victim-gated demos / attacking bumps
@@ -656,21 +689,35 @@ public:
                 }
 
                 // 15 & 16. Flick & Pressure Flick (dodge off carry launching ball toward goal)
-                bool recent_carry = (now - s.last_carry_step) <= flick_win;
+                // Flick off a real roof carry. Gated on the strict balanced-on-roof state (not the
+                // loose "near and above" carry), within 0.45 s. Flat flicks count too: the ball must
+                // either pop up or leave fast toward the opponent goal.
+                const int roof_flick_win = std::max(3, (int)std::lround(0.45f / dt));
+                bool recent_carry = (now - s.last_roof_bal_step) <= roof_flick_win;
                 bool is_dodging = car.isFlipping || car.hasFlipped;
+                const float flick_dir = (car.team == Team::BLUE) ? 1.0f : -1.0f;
+                const float flick_goalward = bvel.y * flick_dir;
                 if (recent_carry && is_dodging && touched
-                    && delta_bvel > 450.0f && bvel.z > 140.0f
+                    && delta_bvel > 450.0f && (bvel.z > 140.0f || flick_goalward > 1100.0f)
                     && vel_to_goal > 0.15f
                     && (now - s.last_flick_step) >= 10) {
                     float power = std::min(1.5f, delta_bvel / 1100.0f);
                     float shot = 0.6f + std::min(1.0f, vel_to_goal * 1.3f);
-                    wt[(int)CoconutTerm::Flick] = (power * shot) * w[(int)CoconutTerm::Flick];
+                    // Longer preceding roof carry -> more credit (up to 1.75x at ~1.5 s).
+                    const float carry_s = (float)s.roof_carry_len * dt;
+                    const float carry_mult = 1.0f + 0.75f * std::clamp(carry_s / 1.5f, 0.0f, 1.0f);
+                    // Flick that puts the ball on target pays extra.
+                    const bool flick_on_target = flick_goalward >= 900.0f && IsBallOnTarget(bpos, bvel, car.team);
+                    const float target_mult = flick_on_target ? 1.6f : 1.0f;
+                    const float flick_val = power * shot * carry_mult * target_mult;
+                    wt[(int)CoconutTerm::Flick] = flick_val * w[(int)CoconutTerm::Flick];
                     if (stats) stats->flicks.fetch_add(1, std::memory_order_relaxed);
                     if (opp_dist_ball < 1300.0f) {
-                        wt[(int)CoconutTerm::PressureFlick] = (power * shot) * w[(int)CoconutTerm::PressureFlick];
+                        wt[(int)CoconutTerm::PressureFlick] = flick_val * w[(int)CoconutTerm::PressureFlick];
                     }
                     s.last_flick_step = now;
                     s.last_carry_step = -999;
+                    s.last_roof_bal_step = -999;
                 }
 
                 // 17. Musty flick (backflip scoop touch from below/behind ball toward goal)
