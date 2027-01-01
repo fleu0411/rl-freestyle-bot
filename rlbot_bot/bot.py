@@ -32,6 +32,11 @@ from src.gigalearn_inference import (
 from src.config import load_config, resolve_project_path
 from src.obs_action import build_obs_builder, get_lookup_table
 
+try:
+    from scripted_kickoff import SpeedflipKickoff, obs_from_rlbot_packet, scripted_kickoff_enabled
+except ImportError:  # package-style import
+    from rlbot_bot.scripted_kickoff import SpeedflipKickoff, obs_from_rlbot_packet, scripted_kickoff_enabled
+
 
 TICK_TIME = 1.0 / 120.0
 JUMP_GROUND_TICKS = 6
@@ -267,6 +272,12 @@ class FreestyleRLBot(Bot):
         self.last_action_frame: Optional[int] = None
         self.converter = PacketConverter()
         self.current_controls = ControllerState()
+        self.kickoff_script = None
+        if scripted_kickoff_enabled(str(Path(__file__).resolve().parent / "kickoff.ini")):
+            self.kickoff_script = SpeedflipKickoff()
+            print("[Fleu Bot] Scripted speed flip kickoff: ON (set scripted_kickoff = false in rlbot_bot/kickoff.ini to disable)")
+        else:
+            print("[Fleu Bot] Scripted speed flip kickoff: OFF")
         self._maybe_load_latest_checkpoint(force=True)
 
     def _resolve_pinned_checkpoint(self) -> Optional[CheckpointInfo]:
@@ -334,6 +345,37 @@ class FreestyleRLBot(Bot):
             return ControllerState()
 
         frame = int(getattr(packet.match_info, "frame_num", 0))
+
+        # Hard-coded speed flip kickoff runs every physics tick, before the policy.
+        if getattr(self, "kickoff_script", None) is not None:
+            try:
+                ko_obs = obs_from_rlbot_packet(packet, self.index)
+                ko_ctrl = self.kickoff_script.step(ko_obs) if ko_obs is not None else None
+            except Exception as exc:
+                ko_ctrl = None
+                if not getattr(self, "_kickoff_error_logged", False):
+                    print(f"[Fleu Bot] Scripted kickoff error, using policy: {exc}")
+                    self._kickoff_error_logged = True
+            if ko_ctrl is not None:
+                self.current_controls = ControllerState(
+                    throttle=float(ko_ctrl.throttle),
+                    steer=float(ko_ctrl.steer),
+                    pitch=float(ko_ctrl.pitch),
+                    yaw=float(ko_ctrl.yaw),
+                    roll=float(ko_ctrl.roll),
+                    jump=bool(ko_ctrl.jump),
+                    boost=bool(ko_ctrl.boost),
+                    handbrake=bool(ko_ctrl.handbrake),
+                )
+                self.prev_action_vec = np.array(
+                    [ko_ctrl.throttle, ko_ctrl.steer, ko_ctrl.pitch, ko_ctrl.yaw, ko_ctrl.roll,
+                     1.0 if ko_ctrl.jump else 0.0, 1.0 if ko_ctrl.boost else 0.0, 1.0 if ko_ctrl.handbrake else 0.0],
+                    dtype=np.float32,
+                )
+                # Let the policy act immediately once the kickoff script releases.
+                self.last_action_frame = None
+                return self.current_controls
+
         if self.last_action_frame is not None:
             elapsed = frame - self.last_action_frame
             if 0 <= elapsed < self.tick_skip:
