@@ -278,11 +278,32 @@ class FreestyleRLBot(Bot):
         if not force and (now - self.last_reload_check) < self.reload_interval:
             return
         self.last_reload_check = now
-        latest = (
-            find_latest_checkpoint(self.checkpoints_nexto_dir)
-            or find_latest_checkpoint(self.checkpoints_cpp_dir)
-            or find_latest_checkpoint(self.checkpoints_dir)
-        )
+        pinned_file = resolve_project_path("play_checkpoint.txt")
+        latest = None
+        if pinned_file.exists():
+            try:
+                raw_pin = pinned_file.read_text(encoding="utf-8").strip()
+                if raw_pin:
+                    pin_path = Path(raw_pin)
+                    if not pin_path.is_absolute():
+                        pin_path = resolve_project_path(raw_pin)
+                    if (pin_path / "POLICY.lt").exists():
+                        from src.checkpoint_utils import CheckpointInfo
+                        ts = int(pin_path.name) if pin_path.name.isdigit() else 0
+                        latest = CheckpointInfo(path=pin_path, timesteps=ts, policy_path=pin_path / "POLICY.lt", bookkeeping={}, backend="gigalearncpp")
+            except Exception as exc:
+                print(f"[FreestyleRL] Ignoring invalid play_checkpoint.txt: {exc}")
+        if latest is None:
+            best_nexto = self.checkpoints_nexto_dir / "best"
+            if (best_nexto / "POLICY.lt").exists():
+                from src.checkpoint_utils import CheckpointInfo
+                latest = CheckpointInfo(path=best_nexto, timesteps=0, policy_path=best_nexto / "POLICY.lt", bookkeeping={}, backend="gigalearncpp")
+        if latest is None:
+            latest = (
+                find_latest_checkpoint(self.checkpoints_nexto_dir)
+                or find_latest_checkpoint(self.checkpoints_cpp_dir)
+                or find_latest_checkpoint(self.checkpoints_dir)
+            )
         if latest is None:
             if force:
                 print(

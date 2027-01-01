@@ -52,3 +52,14 @@ target_include_directories(test_nexto_parity PRIVATE
     ${TORCH_INCLUDE_DIRS}
 )
 target_link_libraries(test_nexto_parity PRIVATE GigaLearnCPP ${TORCH_LIBRARIES})
+
+# Head-to-head Nexto fine-tune evaluator vs original baseline
+add_executable(eval_nexto_vs_baseline
+    tests/eval_nexto_vs_baseline.cpp
+)
+target_include_directories(eval_nexto_vs_baseline PRIVATE
+    src
+    "${GIGALEARN_DIR}/GigaLearnCPP/src"
+    ${TORCH_INCLUDE_DIRS}
+)
+target_link_libraries(eval_nexto_vs_baseline PRIVATE GigaLearnCPP ${TORCH_LIBRARIES})

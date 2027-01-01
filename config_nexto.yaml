@@ -99,9 +99,9 @@ rewards:
   velocity_ball_to_goal: 2.0
   touch_quality: 1.5
   safe_clear_under_pressure: 1.2
-  shadow_positioning: 0.30
-  kickoff_speedflip: 0.40
-  boost_pickup: 0.25
+  shadow_positioning: 0.25
+  kickoff_speedflip: 0.0
+  boost_pickup: 0.20
   boost_discipline: 0.05
   demo_opponent: 1.0
   dribble_to_goal: 0.60
@@ -114,13 +114,13 @@ rewards:
   wall_dash: 0.0
   chain_dash: 0.0
   half_flip: 0.0
-  fast_recovery: 0.05
+  fast_recovery: 0.0
   supersonic_speed: 0.0
 
   # Minor contact-gated freestyle bonuses
   wall_takeoff: 0.50
   empty_wall_jump: -0.15
-  air_touch: 0.25
+  air_touch: 0.20
   air_dribble: 0.60
   flip_reset: 2.00
   multi_reset_bonus: 2.50
