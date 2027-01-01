@@ -152,7 +152,9 @@ rewards:
   supersonic_speed: 0.04          # Maintaining high speed while moving toward ball/play (annealed)
 
   # --- Freestyle Mechanics (amplified by Space Awareness when opponent is far) ---
-  wall_takeoff: 1.60              # Popping ball off wall and jumping after it cleanly
+  wall_takeoff: 0.60              # Base reward: touch ball on wall, jump off after it, stay close in air
+  wall_takeoff_air_touch: 1.20    # Extra bonus for touching the ball again in the air after that takeoff
+  empty_wall_jump: -0.15          # Jumping off a high wall far from the ball with no following touch
   air_touch: 0.70                 # Controlled touches while both car & ball are well off the ground
   air_dribble: 0.30               # Sustained airborne control: staying close under/behind ball moving toward net
   flip_reset: 6.00                # Regaining flip mid-air via 4-wheel ball contact (huge milestone!)
@@ -182,3 +184,17 @@ rlbot:
   agent_id: "fleu0411/rl-freestyle-bot"
   deterministic: true
   auto_reload_seconds: 60
+
+# ============================================================================
+# Wall Takeoff Detection
+# ============================================================================
+config_version: "1.0.1"
+wall_takeoff_detection:
+  window_seconds: 1.0             # Whole takeoff, from wall touch to confirmed flight
+  jump_after_touch_seconds: 0.5   # Car must jump off the wall within this time after touching
+  follow_seconds: 0.4             # Continuous time spent airborne close to the ball
+  follow_distance_uu: 400.0
+  cooldown_seconds: 1.5
+  empty_jump_distance_uu: 800.0
+  empty_jump_grace_seconds: 0.6   # Time allowed to touch the ball or land before penalizing
+  empty_jump_min_height_uu: 350.0 # Lower exits are treated as normal recoveries

@@ -1,0 +1,41 @@
+name: Build Windows desktop app
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build desktop app
+        run: |
+          python -m pip install pyinstaller==6.12.0 pyyaml
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --name FreestyleBot --paths . --hidden-import kit_runtime --hidden-import src.dashboard launcher_gui.py
+      - name: Verify packaged app
+        run: |
+          $p = Start-Process -FilePath .\dist\FreestyleBot.exe -ArgumentList --self-test -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Desktop app self-test failed: $($p.ExitCode)" }
+          Get-Content -Raw .\Update.bat | Out-Null
+          foreach ($file in @("setup.ps1", "update.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { throw ($errors | Out-String) }
+          }
+          $env:PYTHONPATH = (Get-Location).Path
+          python -m py_compile launcher_gui.py kit_runtime.py scripts/update.py
+          if ($LASTEXITCODE -ne 0) { throw "Compilation failed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FreestyleBot-windows
+          path: dist/FreestyleBot.exe
+          if-no-files-found: error

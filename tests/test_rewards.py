@@ -132,7 +132,7 @@ def test_flip_reset_multi_reset_and_flip_after_reset():
     rf.reset(agents, st0, shared)
 
     # Step 1: 4 wheels touch ball & regain flip (has_flipped=False => can_flip/has_flip=True)
-    blue1 = _make_car(0, pos=(0, 520, 920), vel=(0, 400, 100), on_ground=False, has_jumped=False, has_flipped=False, wheels_contact=(True, True, True, True))
+    blue1 = _make_car(0, pos=(0, 520, 920), vel=(0, 400, 100), on_ground=False, has_jumped=False, has_flipped=False, ball_touches=1, wheels_contact=(True, True, True, True))
     st1 = _make_state(blue1, orange, ball_pos=(0, 560, 1040), ball_vel=(0, 400, 150))
     rf.get_rewards(agents, st1, {0: False, 1: False}, {0: False, 1: False}, shared)
     assert shared["reward_breakdown"][0].get("flip_reset", 0.0) > 0.0
@@ -150,7 +150,7 @@ def test_flip_reset_multi_reset_and_flip_after_reset():
         st_w = _make_state(b_wait, orange, ball_pos=(0, 760, 1150), ball_vel=(0, 400, 50))
         rf.get_rewards(agents, st_w, {0: False, 1: False}, {0: False, 1: False}, shared)
 
-    blue_r2 = _make_car(0, pos=(0, 740, 1040), vel=(0, 400, 100), on_ground=False, has_jumped=False, has_flipped=False, wheels_contact=(True, True, True, True))
+    blue_r2 = _make_car(0, pos=(0, 740, 1040), vel=(0, 400, 100), on_ground=False, has_jumped=False, has_flipped=False, ball_touches=1, wheels_contact=(True, True, True, True))
     st_r2 = _make_state(blue_r2, orange, ball_pos=(0, 760, 1150), ball_vel=(0, 400, 100))
     rf.get_rewards(agents, st_r2, {0: False, 1: False}, {0: False, 1: False}, shared)
     assert shared["reward_breakdown"][0].get("multi_reset_bonus", 0.0) > 0.0
@@ -168,7 +168,7 @@ def test_musty_maktuf_and_arsenal_detection():
     b0 = _make_car(0, pos=(0, 500, 900), on_ground=False, has_jumped=True, has_flipped=True, roll=math.pi, wheels_contact=(False,) * 4)
     rf.reset(agents, _make_state(b0, orange, ball_pos=(0, 540, 1040), ball_vel=(0, 300, 100)), shared)
 
-    b1 = _make_car(0, pos=(0, 520, 920), on_ground=False, has_jumped=False, has_flipped=False, roll=math.pi, wheels_contact=(True,) * 4)
+    b1 = _make_car(0, pos=(0, 520, 920), on_ground=False, has_jumped=False, has_flipped=False, roll=math.pi, ball_touches=1, wheels_contact=(True,) * 4)
     rf.get_rewards(agents, _make_state(b1, orange, ball_pos=(0, 540, 1040), ball_vel=(0, 400, 350)), {0: False, 1: False}, {0: False, 1: False}, shared)
     assert shared["reward_breakdown"][0].get("maktuf_reset", 0.0) > 0.0
 
@@ -194,11 +194,16 @@ def test_movement_wave_dash_wall_dash_and_chain_dash():
     rf.get_rewards(agents, _make_state(b1, orange), {0: False, 1: False}, {0: False, 1: False}, shared)
     assert shared["reward_breakdown"][0].get("wave_dash", 0.0) > 0.0
 
-    # Immediate follow-up dash on wall -> wall_dash + chain_dash
-    b2 = _make_car(0, pos=(common_values.SIDE_WALL_X - 20, 300, 400), vel=(0, 1500, 0), roll=-math.pi / 2, on_ground=True, is_flipping=False)
+    # Wall dash: leave the wall with a new flip and immediately return to that wall faster.
+    x = common_values.SIDE_WALL_X - 20
+    b2 = _make_car(0, pos=(x, 300, 400), vel=(0, 1500, 0), roll=-math.pi / 2, on_ground=True)
     rf.get_rewards(agents, _make_state(b2, orange), {0: False, 1: False}, {0: False, 1: False}, shared)
-    b3 = _make_car(0, pos=(common_values.SIDE_WALL_X - 20, 450, 420), vel=(0, 2000, 0), roll=-math.pi / 2, on_ground=True, is_flipping=True)
+    b2 = _make_car(0, pos=(x, 340, 400), vel=(0, 1500, 0), roll=-math.pi / 2, on_ground=True)
+    rf.get_rewards(agents, _make_state(b2, orange), {0: False, 1: False}, {0: False, 1: False}, shared)
+    b3 = _make_car(0, pos=(x - 40, 380, 420), vel=(0, 1550, 0), roll=-math.pi / 2, on_ground=False, is_flipping=True, has_jumped=True, wheels_contact=(False,) * 4)
     rf.get_rewards(agents, _make_state(b3, orange), {0: False, 1: False}, {0: False, 1: False}, shared)
+    b4 = _make_car(0, pos=(x, 450, 420), vel=(0, 2000, 0), roll=-math.pi / 2, on_ground=True)
+    rf.get_rewards(agents, _make_state(b4, orange), {0: False, 1: False}, {0: False, 1: False}, shared)
     assert shared["reward_breakdown"][0].get("wall_dash", 0.0) > 0.0
     assert shared["reward_breakdown"][0].get("chain_dash", 0.0) > 0.0
 

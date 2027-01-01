@@ -8,7 +8,8 @@ import numpy as np
 from rlgym.rocket_league import common_values
 from rlgym.rocket_league.api import GameState
 
-from .helpers import attack_goal_pos, is_near_wall, is_on_arena_surface, is_on_wall, safe_norm, safe_unit
+from .helpers import attack_goal_pos, is_on_arena_surface, is_on_wall, safe_norm, safe_unit
+from .wall import WallTakeoffDetector
 
 
 @dataclass
@@ -28,6 +29,11 @@ class _CarFreestyleState:
     last_freestyle_step: int = -999
     last_freestyle_resets: int = 0
     last_musty_step: int = -999
+    last_own_touch_step: int = -999
+    prev_touch: bool = False
+    last_air_contact_step: int = -999
+    dribble_paid_steps: int = 0
+    dribble_control_steps: int = 0
 
 
 class FreestyleRewards:
@@ -37,19 +43,21 @@ class FreestyleRewards:
     goes for clips when it has time & space and plays safe under pressure.
     """
 
-    def __init__(self, step_dt: float = 8.0 / 120.0) -> None:
+    def __init__(self, step_dt: float = 8.0 / 120.0, wall_cfg=None) -> None:
         self.step_dt = step_dt
+        self.wall = WallTakeoffDetector(step_dt, wall_cfg)
         self.step_count = 0
         self.prev_ball_vel = np.zeros(3, dtype=np.float32)
         self.cars: Dict[Any, _CarFreestyleState] = {}
 
     def reset(self, state: GameState) -> None:
+        self.wall.reset(state)
         self.step_count = 0
         self.prev_ball_vel = np.array(state.ball.linear_velocity, dtype=np.float32)
         self.cars = {}
         for aid, car in state.cars.items():
             self.cars[aid] = _CarFreestyleState(
-                prev_on_ground=bool(car.on_ground),
+                prev_on_ground=is_on_arena_surface(car),
                 prev_on_wall=is_on_wall(car),
                 prev_has_flip=bool(car.has_flip or car.can_flip),
                 prev_is_flipping=bool(car.is_flipping),
@@ -61,6 +69,7 @@ class FreestyleRewards:
         freestyle_mults: Dict[Any, float],
     ) -> Tuple[Dict[Any, Dict[str, float]], Dict[Any, Dict[str, int]]]:
         self.step_count += 1
+        wall_terms, wall_events = self.wall.compute(state, freestyle_mults)
         ball_pos = state.ball.position
         ball_vel = state.ball.linear_velocity
         delta_ball_vel = safe_norm(ball_vel - self.prev_ball_vel)
@@ -104,6 +113,7 @@ class FreestyleRewards:
             freestyle_goal_r = 0.0
 
             ev = {
+                "air_touch": 0,
                 "wall_takeoff": 0,
                 "flip_reset": 0,
                 "multi_reset": 0,
@@ -116,6 +126,8 @@ class FreestyleRewards:
             if on_surface:
                 # Reset airborne play counters when back on ground
                 st.air_dribble_steps = 0
+                st.dribble_paid_steps = 0
+                st.last_own_touch_step = -999
                 st.possession_resets = 0
                 st.pending_reset_flip_use = False
                 st.prev_air_steps = 0
@@ -124,35 +136,36 @@ class FreestyleRewards:
 
             if not car.is_demoed:
                 # ----------------------------------------------------------
-                # 1. Wall Takeoff: pop ball off wall, jump off wall closely behind it
+                # 1. Wall Takeoff: strict sequence, counted once per takeoff
                 # ----------------------------------------------------------
-                if (on_wall or is_near_wall(pos, 450.0)) and car.ball_touches > 0 and float(ball_pos[2]) > 260.0:
-                    if float(ball_vel[2]) > 150.0:
-                        st.wall_pop_step = self.step_count
-                        st.wall_takeoff_paid = False
-
-                if (
-                    not st.wall_takeoff_paid
-                    and airborne
-                    and (self.step_count - st.wall_pop_step) * self.step_dt <= 1.1
-                    and float(pos[2]) > 350.0
-                    and float(ball_pos[2]) > 400.0
-                    and dist_to_ball < 650.0
-                    and float(vel[2]) > 100.0
-                ):
-                    wall_takeoff_r = 1.0 * fs_mult
-                    st.wall_takeoff_paid = True
+                wall_r = wall_terms[aid]
+                ev.update(wall_events[aid])
+                if ev["wall_takeoff"] or ev["wall_takeoff_air_touch"]:
                     st.last_freestyle_step = self.step_count
-                    ev["wall_takeoff"] = 1
+
+                opponent_touch = any(
+                    int(o.ball_touches or 0) > 0
+                    for oid, o in state.cars.items()
+                    if oid != aid and o.team_num != car.team_num
+                )
+                touched = int(car.ball_touches or 0) > 0 and dist_to_ball < 280.0
+                if touched and airborne:
+                    st.last_own_touch_step = self.step_count
+                elif opponent_touch:
+                    st.last_own_touch_step = -999
 
                 # ----------------------------------------------------------
-                # 2. Air Touch (controlled airborne ball contact, cooldown=5 steps)
+                # 2. Air Touch: a distinct contact after sustained flight
                 # ----------------------------------------------------------
                 if (
                     airborne
-                    and car.ball_touches > 0
+                    and touched
+                    and not opponent_touch
+                    and st.prev_air_steps >= 3
+                    and not st.prev_touch
                     and float(pos[2]) > 220.0
                     and float(ball_pos[2]) > 260.0
+                    and float(np.linalg.norm(ball_vel - vel)) < 1800.0
                     and (self.step_count - st.last_air_touch_step) >= 5
                 ):
                     height_bonus = min(1.0, float(ball_pos[2]) / 1200.0)
@@ -160,23 +173,28 @@ class FreestyleRewards:
                     air_touch_r = (0.45 + 0.35 * height_bonus + 0.40 * goal_bonus) * fs_mult
                     st.last_air_touch_step = self.step_count
                     st.last_freestyle_step = self.step_count
+                    ev["air_touch"] = 1
 
                 # ----------------------------------------------------------
-                # 3. Sustained Air Dribble (close airborne control moving toward net)
+                # 3. Sustained Air Dribble (requires own recent airborne touch)
                 # ----------------------------------------------------------
                 if (
                     airborne
+                    and (self.step_count - st.last_own_touch_step) * self.step_dt <= 1.2
                     and float(pos[2]) > 250.0
                     and float(ball_pos[2]) > 280.0
                     and dist_to_ball < 360.0
                     and float(pos[2]) <= float(ball_pos[2]) + 75.0
+                    and safe_norm(ball_vel - vel) < 900.0
                     and (ball_vel_to_goal > 0.05 or float(ball_vel[2]) > 50.0)
                 ):
                     st.air_dribble_steps = min(45, st.air_dribble_steps + 1)
                     # Smooth ramp so sustained carries beat single lucky brushes
                     carry_scale = min(1.0, st.air_dribble_steps / 12.0)
                     proximity = 1.0 - (dist_to_ball / 360.0)
-                    air_dribble_r = (0.4 + 0.6 * carry_scale) * (0.5 + 0.5 * proximity) * fs_mult
+                    if st.dribble_paid_steps < 45:
+                        air_dribble_r = (0.4 + 0.6 * carry_scale) * (0.5 + 0.5 * proximity) * fs_mult
+                        st.dribble_paid_steps += 1
                     if st.air_dribble_steps >= 6:
                         st.last_freestyle_step = self.step_count
                 else:
@@ -185,22 +203,21 @@ class FreestyleRewards:
                 # ----------------------------------------------------------
                 # 4. Flip Reset + Multi-Reset + Maktuf + Arsenal Detection
                 # ----------------------------------------------------------
-                # True Rocket League flip reset: airborne car gets all 4 wheels on ball
-                # and regains its flip (has_flip transitions False -> True while airborne,
-                # OR wheels_with_contact == 4 on ball while airborne after jump timer).
+                # A real reset restores a previously unavailable flip through the
+                # car's own contact with the ball. Proximity or wheel flags alone
+                # are not enough.
                 regained_flip = (not st.prev_has_flip) and has_flip_now
-                four_wheel_ball_hit = (
-                    wheels_contact >= 4
-                    and dist_to_ball < 240.0
-                    and st.prev_air_steps >= 3
-                    and (self.step_count - st.last_reset_step) >= 8
-                )
                 is_flip_reset = (
                     airborne
+                    and not st.prev_on_ground
                     and float(pos[2]) > 220.0
                     and float(ball_pos[2]) > 250.0
-                    and dist_to_ball < 260.0
-                    and (regained_flip or (four_wheel_ball_hit and has_flip_now))
+                    and touched
+                    and not opponent_touch
+                    and dist_to_ball < 240.0
+                    and regained_flip
+                    and not car.has_jumped
+                    and not car.is_flipping
                     and (self.step_count - st.last_reset_step) >= 8
                 )
 
@@ -219,13 +236,25 @@ class FreestyleRewards:
                         multi_reset_r = float(st.possession_resets - 1) * fs_mult
                         ev["multi_reset"] = 1
 
-                    # Maktuf-style reset: inverted/side-rolled underside scoop with strong upward lift
-                    if float(up[2]) < -0.35 and float(ball_vel[2]) > 220.0:
+                    # Named reset styles require the reset contact itself to lift the ball.
+                    lift = float(ball_vel[2]) - float(self.prev_ball_vel[2])
+                    under_ball = float(ball_pos[2]) - float(pos[2])
+                    # Maktuf-style: upside down beneath the ball, scooping it up.
+                    if (
+                        float(up[2]) < -0.60
+                        and under_ball > 60.0
+                        and float(ball_vel[2]) > 220.0
+                        and lift > 120.0
+                    ):
                         maktuf_r = 1.0 * fs_mult
                         ev["maktuf"] = 1
-
-                    # Arsenal-style reset: nose pitched downward under the ball popping it upward
-                    if float(fwd[2]) < -0.35 and float(pos[2]) < float(ball_pos[2]) + 30.0:
+                    # Arsenal-style: nose distinctly downward, car below the ball.
+                    elif (
+                        float(fwd[2]) < -0.60
+                        and under_ball > 60.0
+                        and float(ball_vel[2]) > 200.0
+                        and lift > 120.0
+                    ):
                         arsenal_r = 1.0 * fs_mult
                         ev["arsenal"] = 1
 
@@ -236,7 +265,7 @@ class FreestyleRewards:
                     dt_reset = (self.step_count - st.last_reset_step) * self.step_dt
                     if dt_reset > 2.2:
                         st.pending_reset_flip_use = False
-                    elif (car.is_flipping or car.has_flipped) and car.ball_touches > 0 and delta_ball_vel > 220.0:
+                    elif airborne and car.is_flipping and touched and not opponent_touch and delta_ball_vel > 220.0:
                         power = min(1.5, delta_ball_vel / 800.0)
                         goal_align = max(0.2, 0.5 + 0.5 * ball_vel_to_goal)
                         flip_after_reset_r = power * goal_align * fs_mult
@@ -244,30 +273,38 @@ class FreestyleRewards:
                         st.last_freestyle_step = self.step_count
 
                 # ----------------------------------------------------------
-                # 6. Musty Flick Detection
-                # Backflip scoop touch from below/behind the ball with strong forward/upward pop
+                # 6. Musty Flick: actual backflip, hitting from below and behind
                 # ----------------------------------------------------------
+                flip_torque = getattr(car, "flip_torque", None)
+                # RocketSim: flipRelTorque.y > 0 is a forward dodge, < 0 a backward dodge.
+                backflip = (
+                    flip_torque is not None
+                    and float(flip_torque[1]) < -0.5
+                    and abs(float(flip_torque[1])) > abs(float(flip_torque[0]))
+                )
+                goal_gain = float(np.dot(ball_vel - self.prev_ball_vel, to_goal))
+                behind_ball = float(np.dot(car_to_ball[:2], safe_unit(att_goal - pos)[:2])) > 30.0
+                tilted = float(up[2]) < 0.25 or float(fwd[2]) < -0.25
                 if (
                     airborne
                     and car.is_flipping
-                    and car.ball_touches > 0
-                    and (self.step_count - st.last_musty_step) >= 12
-                    and float(pos[2]) <= float(ball_pos[2]) + 40.0
+                    and backflip
+                    and tilted
+                    and touched
+                    and not opponent_touch
+                    and (self.step_count - st.last_musty_step) >= 15
+                    and float(ball_pos[2]) - float(pos[2]) >= 35.0
+                    and float(ball_pos[2]) > 140.0
+                    and behind_ball
                     and delta_ball_vel > 380.0
+                    and goal_gain > 300.0
+                    and float(ball_vel[2]) > -50.0
                     and ball_vel_to_goal > 0.15
                 ):
-                    # Car is tilted past vertical / inverted or pitching back during scoop
-                    backflip_posture = (float(up[2]) < 0.25) or (float(fwd[2]) < -0.25)
-                    # Check flip_torque pitch sign if available (negative/backward pitch)
-                    flip_torque = getattr(car, "flip_torque", None)
-                    has_pitch_torque = (
-                        flip_torque is not None and abs(float(flip_torque[1])) > 0.2
-                    )
-                    if backflip_posture or has_pitch_torque:
-                        musty_r = min(1.5, delta_ball_vel / 900.0) * fs_mult
-                        st.last_musty_step = self.step_count
-                        st.last_freestyle_step = self.step_count
-                        ev["musty"] = 1
+                    musty_r = min(1.5, delta_ball_vel / 900.0) * fs_mult
+                    st.last_musty_step = self.step_count
+                    st.last_freestyle_step = self.step_count
+                    ev["musty"] = 1
 
                 # ----------------------------------------------------------
                 # 7. Freestyle Goal Bonus (scoring within 4.5s of a freestyle play)
@@ -280,13 +317,16 @@ class FreestyleRewards:
                         ev["freestyle_goal"] = 1
 
             # Update per-car history
-            st.prev_on_ground = bool(car.on_ground)
+            st.prev_on_ground = bool(on_surface)
+            st.prev_touch = int(car.ball_touches or 0) > 0
             st.prev_on_wall = on_wall
             st.prev_has_flip = has_flip_now
             st.prev_is_flipping = bool(car.is_flipping)
 
             out[aid] = {
-                "wall_takeoff": wall_takeoff_r,
+                "wall_takeoff": wall_terms[aid]["wall_takeoff"],
+                "wall_takeoff_air_touch": wall_terms[aid]["wall_takeoff_air_touch"],
+                "empty_wall_jump": wall_terms[aid]["empty_wall_jump"],
                 "air_touch": air_touch_r,
                 "air_dribble": air_dribble_r,
                 "flip_reset": flip_reset_r,

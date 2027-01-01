@@ -1,5 +1,7 @@
 # RL Freestyle Bot Training Kit
 
+**Open the app:** Download and extract the Windows release zip, then double-click **`FreestyleBot.exe`** (or **`Open App.bat`**) in the kit folder. A desktop window opens with large buttons. On your first run, click **Setup**, then **Start Training**. Next time, click **Resume** to continue your saved bot.
+
 A one-click Windows training kit for training your own **freestyle + SSL-style Rocket League bot** with **RLGym v2**, **RocketSim**, and **rlgym-ppo**, then playing against or watching it offline in **RLBot v5**.
 
 > **Offline Use Only:** RLBot bots are strictly for **offline / local matches**. Never use bots in online Rocket League matches.
@@ -14,9 +16,9 @@ A one-click Windows training kit for training your own **freestyle + SSL-style R
 - **Space Awareness:** Automatically scales freestyle rewards up when opponents are far away (giving you time & space) and scales safe clears, quick shots, and shadow defense up when opponents are pressuring you.
 - **SSL Competitive Foundation:** Goal zero-sum rewards, velocity ball-to-goal, touch quality (height + impulse with anti-farming cooldown), boost pickup & discipline, demos/bumps, kickoff speedflip approach, shadow positioning, and idle penalty.
 - **4-Stage Curriculum + Reward Annealing:** Automatically progresses from ground play/recoveries -> aerials & wall takeoffs -> freestyle & multi-resets -> SSL 1v1 with space-aware freestyle drills, while gently annealing dense shaping rewards so clean goals dominate late.
-- **Live Local Dashboard:** Zero-dependency dark-mode dashboard at `http://127.0.0.1:8765` showing total steps, steps/sec (SPS), equivalent in-game hours simulated, wall time, curriculum stage, average reward, mechanic counters (flip resets, air touches, wall takeoffs, dashes, goals), latest checkpoint, and self-play ELO standings.
+- **Live Local Dashboard:** Zero-dependency dark-mode dashboard at `http://127.0.0.1:8765` showing total steps, steps/sec (SPS), equivalent in-game hours simulated, wall time, curriculum stage, average reward, games played (completed episodes, split into drills and 1v1 kickoff games), goals per game, mechanic counters (flip resets, air touches, wall takeoffs, dashes, goals), latest checkpoint, and self-play ELO standings.
 - **RLBot v5 Ready:** Includes `rlbot_bot/bot.toml` and `rlbot_bot/bot.py` that automatically load your latest trained checkpoint.
-- **One-Click GUI & Non-Interactive Setup:** Double-click `Start.bat` for the dark-mode menu, or run `setup.bat --yes` for a single-command unattended install.
+- **One-Click GUI & Non-Interactive Setup:** Double-click `FreestyleBot.exe`, `Open App.bat`, or `Start.bat` to open the dark desktop app without a console window. If the desktop window cannot open, a fallback menu is available. Run `setup.bat --yes` for a single-command unattended install.
 
 ---
 
@@ -29,9 +31,11 @@ A one-click Windows training kit for training your own **freestyle + SSL-style R
 
 ### Option A — One-Click GUI
 1. Download and unzip the latest release (or clone this repo).
-2. Double-click **`Start.bat`**.
-3. Click **`1. Install / Run Setup (CUDA + Meshes)`** (takes ~3–5 minutes the first time).
-4. Click **`2. Start / Resume Training`** — your live dashboard opens automatically at `http://127.0.0.1:8765`.
+2. Double-click **`FreestyleBot.exe`** or **`Open App.bat`**. Keep the executable inside the extracted kit folder.
+3. Click **Setup** (takes ~3–5 minutes the first time).
+4. Click **Start Training**, or **Resume** if you already have a checkpoint. The live dashboard opens automatically at `http://127.0.0.1:8765`.
+
+Training runs in the background, and the app shows steps, speed, curriculum stage, and games played. Click **Stop** to save a checkpoint and stop. **Start Training** begins a new bot; if you confirm this when checkpoints already exist, the previous checkpoints are moved to a separate archive folder. Logs are available under **Open logs** (`data/logs/`).
 
 ### Option B — Single-Command Non-Interactive Setup (PowerShell / CMD)
 ```bat
@@ -52,10 +56,53 @@ powershell -NoProfile -ExecutionPolicy Bypass -File setup.ps1 -Silent -RlPath "D
 
 ---
 
+## Updating
+
+Click **Update** in the app, or double-click **`Update.bat`**.
+
+For a completely unattended update that resumes training:
+
+```bat
+Update.bat --yes --resume
+```
+
+or in PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\update.ps1 -Silent -Resume
+```
+
+Omit `--resume` / `-Resume` if you only want to update. The updater downloads the latest GitHub release, stops this kit's training, and installs the new files. It keeps `checkpoints/`, `collision_meshes/`, `.venv/`, `data/`, and `logs/`. Your `config.yaml` values are preserved and new settings are added. Dependencies are reinstalled only when `requirements.txt` changes. Previous code and configuration are backed up in `data/update_backups/`.
+
+v1.0.0 does not include the updater. To upgrade v1.0.0, run this in PowerShell, replacing the first line with your kit folder:
+
+```powershell
+$Kit = "C:\Path\To\rl-freestyle-bot"
+$Updater = Join-Path $env:TEMP "freestyle-update.ps1"
+Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/fleu0411/rl-freestyle-bot/main/update.ps1" -OutFile $Updater
+powershell -NoProfile -ExecutionPolicy Bypass -File $Updater -Silent -Resume -InstallDir $Kit
+```
+
+If you need to update manually, stop training, download the latest release zip, extract it into a **separate** folder, and run the updater from that new folder against your existing kit:
+
+```powershell
+& "$Kit\.venv\Scripts\python.exe" "C:\Path\To\New\rl-freestyle-bot\scripts\update.py" --yes --root $Kit
+```
+
+Your existing checkpoints remain compatible with v1.0.1: observations, actions, and the neural network have not changed.
+
+When upgrading from v1.0.0, an unchanged `wall_takeoff` value of `1.60` is migrated to the new default of `0.60`. A customized value is kept. Detection thresholds are editable under `wall_takeoff_detection` in `config.yaml`.
+
+### Game and mechanic statistics
+
+**Games played** counts completed training episodes across all parallel workers, starting with v1.0.1. An episode ends after a goal or a timeout. Kickoff episodes are listed as 1v1 games; episodes starting from curriculum setups are drills. Games played and mechanic counters are saved in `data/training_stats.json` and continue when you resume. The dashboard and the rewards now use the same mechanic detectors. The old v1.0.0 counters used looser estimates, so the new counters begin fresh when upgrading from v1.0.0.
+
+---
+
 ## Editing Rewards & Hyperparameters
 
 Every weight, curriculum threshold, space-awareness distance, and PPO setting lives in **`config.yaml`**.
-You can edit it directly from the GUI (**`5. Edit Rewards & Settings`**) or in any text editor. Changes take effect the next time you start or resume training.
+You can edit it directly from the GUI (**Edit Rewards**) or in any text editor. Changes take effect the next time you start or resume training.
 
 ### Plain-English Reward Breakdown
 
@@ -90,8 +137,10 @@ You can edit it directly from the GUI (**`5. Edit Rewards & Settings`**) or in a
 
 | Term | Default Weight | What behavior it pushes |
 |---|---:|---|
-| `wall_takeoff` | `1.60` | Popping the ball off the wall and jumping off right behind it while staying close. |
-| `air_touch` | `0.70` | Controlled touches while both car and ball are well airborne (5-step cooldown). |
+| `wall_takeoff` | `0.60` | The car touches the ball while on the wall, the ball leaves the wall, and the car jumps off within 0.5 seconds and stays within 400 uu of the ball for at least 0.4 seconds in the air. The whole sequence must finish within 1 second; a cooldown prevents repeated rewards. |
+| `wall_takeoff_air_touch` | `1.20` | Extra one-time bonus for a follow-up air touch after a confirmed wall takeoff. |
+| `empty_wall_jump` | `-0.15` | Jumping off a high wall while the ball is more than 800 uu away and not touching it afterward. Driving down the wall, landing, and recoveries are not penalized. Set to `0` to disable. |
+| `air_touch` | `0.70` | Distinct controlled touches while both car and ball are well airborne, after the car has been in the air for several steps. |
 | `air_dribble` | `0.30` | Sustained airborne proximity under/behind the ball while carrying it upward/toward net. |
 | `flip_reset` | `6.00` | Regaining your flip mid-air via 4-wheel ball contact while airborne. |
 | `multi_reset_bonus` | `5.00` | Escalating bonus for 2nd, 3rd, 4th+ flip resets in the same airborne play. |

@@ -54,7 +54,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="card"><div class="label">Average Reward</div><div class="val" id="reward" style="color:var(--amber)">0.00</div><div class="sub" id="speed">Avg Car Speed: 0 uu/s</div></div>
   </div>
   <div class="card" style="margin-bottom:18px;">
-    <div class="label">Mechanic Counters (Session Totals / Last Iteration)</div>
+    <div class="label">Mechanic Counters (Saved Totals / Last Iteration)</div>
     <div class="mech-grid">
       <div class="mech"><div class="label">Flip Resets</div><div class="v" id="mResets">0</div></div>
       <div class="mech"><div class="label">Air Touches</div><div class="v" id="mAir">0</div></div>
@@ -62,6 +62,21 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="mech"><div class="label">Dashes</div><div class="v" id="mDash">0</div></div>
       <div class="mech"><div class="label">Goals</div><div class="v" id="mGoals" style="color:var(--green)">0</div></div>
     </div>
+  </div>
+  <div class="card" style="margin-bottom:18px;">
+    <div class="label">Games Played (Completed Training Episodes)</div>
+    <div class="mech-grid">
+      <div class="mech"><div class="label">Total Games</div><div class="v" id="gTotal">0</div></div>
+      <div class="mech"><div class="label">1v1 Kickoff Games</div><div class="v" id="gMatches">0</div></div>
+      <div class="mech"><div class="label">Drills</div><div class="v" id="gDrills">0</div></div>
+      <div class="mech"><div class="label">Goals / Game</div><div class="v" id="gGoals">0.00</div></div>
+    </div>
+    <div class="sub" id="gStages" style="margin-top:10px"></div>
+    <div class="sub" id="gScenarios"></div>
+  </div>
+  <div class="card" style="margin-bottom:18px;">
+    <div class="label">Movement &amp; Additional Mechanics (Saved Totals)</div>
+    <div class="sub" id="extraStats">-</div>
   </div>
   <div class="row2">
     <div class="card"><div class="label">Steps/Sec Trend</div><svg id="chart" viewBox="0 0 600 180" preserveAspectRatio="none"></svg></div>
@@ -102,6 +117,14 @@ async function poll() {
     document.getElementById('mWall').textContent = fmtNum(tot.wall_takeoffs) + ' (+' + (rec.wall_takeoffs || 0) + ')';
     document.getElementById('mDash').textContent = fmtNum(tot.dashes) + ' (+' + (rec.dashes || 0) + ')';
     document.getElementById('mGoals').textContent = fmtNum(tot.goals) + ' (+' + (rec.goals || 0) + ')';
+    var g = s.games || {}, ex = s.extra_totals || {};
+    document.getElementById('gTotal').textContent = fmtNum(s.games_played);
+    document.getElementById('gMatches').textContent = fmtNum(g.games_1v1);
+    document.getElementById('gDrills').textContent = fmtNum(g.games_drills);
+    document.getElementById('gGoals').textContent = Number(s.goals_per_game || 0).toFixed(2);
+    document.getElementById('gStages').textContent = [1,2,3,4].map(function(i){return 'Stage '+i+': '+fmtNum(g['games_stage_'+i]);}).join('  |  ');
+    document.getElementById('gScenarios').textContent = [['kickoff','Kickoff'],['ground_dribble_recovery','Ground & recovery'],['wall_roll_setup','Ball up wall'],['wall_under_ball','Car on wall'],['air_dribble_setup','Air dribble'],['high_aerial_reset','High aerial reset']].map(function(x){return x[1]+': '+fmtNum(g['games_'+x[0]]);}).join('  |  ');
+    document.getElementById('extraStats').textContent = [['wave_dash','Wave dashes'],['zap_dash','Zap dashes'],['wall_dash','Wall dashes'],['chain_dash','Chain dash bonuses'],['half_flip','Half-flips'],['wall_takeoff_air_touch','Takeoff follow-up touches'],['empty_wall_jump','Empty wall jumps'],['musty','Mustys'],['maktuf','Maktufs'],['arsenal','Arsenal resets']].map(function(x){return x[1]+': '+fmtNum(ex[x[0]]);}).join('  |  ');
     drawChart(s.history || []);
     var elo = d.elo || {}; var rows = elo.ratings || [];
     var tbody = document.getElementById('eloBody');

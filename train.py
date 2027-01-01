@@ -139,12 +139,49 @@ def main() -> None:
         sys.exit(1)
 
     if dash_cfg.get("enabled", True) and not args.no_dashboard:
-        start_dashboard_server(
-            data_dir=data_dir,
-            host=str(dash_cfg.get("host", "127.0.0.1")),
-            port=int(dash_cfg.get("port", 8765)),
-            open_browser=args.open_dashboard,
-        )
+        dash_host = str(dash_cfg.get("host", "127.0.0.1"))
+        dash_port = int(dash_cfg.get("port", 8765))
+        server = start_dashboard_server(data_dir=data_dir, host=dash_host, port=dash_port, open_browser=False)
+        if server is None:
+            # The desktop app may be serving the dashboard. Take over if the app closes.
+            import threading
+            import time
+            import webbrowser
+
+            def keep_dashboard():
+                while True:
+                    time.sleep(3)
+                    if start_dashboard_server(data_dir=data_dir, host=dash_host, port=dash_port) is not None:
+                        return
+            threading.Thread(target=keep_dashboard, daemon=True).start()
+        if args.open_dashboard:
+            webbrowser.open(f"http://127.0.0.1:{dash_port}")
+
+    if args.fresh and ckpt_dir.exists():
+        # Keep an archived copy so a fresh run can never overwrite or be confused with older checkpoints.
+        existing = [p for p in ckpt_dir.iterdir() if p.is_dir() and p.name.isdigit()]
+        if existing:
+            import time
+            archive = ckpt_dir.parent / (ckpt_dir.name + "_archive_" + time.strftime("%Y%m%d-%H%M%S"))
+            archive.mkdir(parents=True, exist_ok=False)
+            for p in existing:
+                p.rename(archive / p.name)
+            print(f"Previous checkpoints moved to {archive}")
+    if args.fresh:
+        progress = data_dir / "progress.json"
+        if progress.exists():
+            progress.unlink()
+        old_stats = data_dir / "training_stats.json"
+        if old_stats.exists():
+            import time
+            old_stats.rename(data_dir / ("training_stats_archive_" + time.strftime("%Y%m%d-%H%M%S") + ".json"))
+    else:
+        found = find_latest_checkpoint(ckpt_dir)
+        if found is not None:
+            import json
+            (data_dir / "progress.json").write_text(
+                json.dumps({"cumulative_timesteps": found.timesteps}), encoding="utf-8"
+            )
 
     latest = None if args.fresh else find_latest_checkpoint(ckpt_dir)
     load_folder = str(latest.path) if latest is not None else None
@@ -194,7 +231,64 @@ def main() -> None:
         random_seed=int(ppo_cfg.get("random_seed", 42)),
         device=str(ppo_cfg.get("device", "auto")),
     )
-    learner.learn()
+    # Allow the app and updater to stop training and save a checkpoint safely.
+    import json
+    import rlgym_ppo.learner as learner_module
+    from src.config import PROJECT_ROOT
+
+    stop_file = data_dir / "stop.request"
+    record_file = data_dir / "training_process.json"
+    if stop_file.exists():
+        stop_file.unlink()
+
+    original_kb = learner_module.KBHit
+
+    class StopAwareKB(original_kb):
+        def __init__(self):
+            # Redirected or missing stdin is normal for a hidden app process on Linux.
+            self._headless = not sys.stdin or not sys.stdin.isatty()
+            if not self._headless or os.name == "nt":
+                super().__init__()
+            self._stop_seen = False
+
+        def kbhit(self):
+            if stop_file.exists():
+                self._stop_seen = True
+                return True
+            if self._headless and os.name != "nt":
+                return False
+            return super().kbhit()
+
+        def getch(self):
+            if self._stop_seen:
+                return "q"
+            return super().getch()
+
+    learner_module.KBHit = StopAwareKB
+    record = {"pid": os.getpid(), "root": str(PROJECT_ROOT), "graceful_stop": True}
+    try:
+        import psutil
+        record["create_time"] = psutil.Process(os.getpid()).create_time()
+    except Exception:
+        pass
+    record_file.write_text(json.dumps(record), encoding="utf-8")
+    try:
+        learner.learn()
+    finally:
+        learner_module.KBHit = original_kb
+        for f in (stop_file, record_file):
+            try:
+                f.unlink()
+            except FileNotFoundError:
+                pass
+        stats_path = data_dir / "training_stats.json"
+        try:
+            stats = json.loads(stats_path.read_text(encoding="utf-8"))
+            stats["status"] = "stopped"
+            stats["sps"] = 0
+            stats_path.write_text(json.dumps(stats, indent=2), encoding="utf-8")
+        except (OSError, ValueError):
+            pass
 
 
 if __name__ == "__main__":

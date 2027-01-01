@@ -9,6 +9,7 @@ import numpy as np
 from rlgym.api import RewardFunction
 from rlgym.rocket_league.api import GameState
 
+from .. import event_bus
 from .freestyle import FreestyleRewards
 from .general import GeneralRewards
 from .helpers import compute_space_multipliers
@@ -33,6 +34,13 @@ ZERO_SUM_KEYS = {
 }
 
 
+# Defaults also apply when an older config is loaded directly.
+NEW_REWARD_DEFAULTS = {
+    "wall_takeoff_air_touch": 1.20,
+    "empty_wall_jump": -0.15,
+}
+
+
 class FreestyleRewardSystem(RewardFunction[Any, GameState, float]):
     """Master RLGym v2 RewardFunction driven entirely by config.yaml."""
 
@@ -43,7 +51,7 @@ class FreestyleRewardSystem(RewardFunction[Any, GameState, float]):
     ) -> None:
         self.cfg = cfg
         self.weights: Dict[str, float] = {
-            k: float(v) for k, v in cfg.get("rewards", {}).items()
+            k: float(v) for k, v in {**NEW_REWARD_DEFAULTS, **cfg.get("rewards", {})}.items()
         }
         self.space_cfg: Dict[str, Any] = cfg.get("space_awareness", {})
         self.schedule_cfg: Dict[str, Any] = cfg.get("reward_schedule", {})
@@ -56,7 +64,7 @@ class FreestyleRewardSystem(RewardFunction[Any, GameState, float]):
 
         self.general = GeneralRewards(step_dt=self.step_dt)
         self.movement = MovementRewards(step_dt=self.step_dt)
-        self.freestyle = FreestyleRewards(step_dt=self.step_dt)
+        self.freestyle = FreestyleRewards(step_dt=self.step_dt, wall_cfg=cfg.get('wall_takeoff_detection', {}))
 
     def _get_cumulative_timesteps(self) -> int:
         if self.progress_file is None:
@@ -92,6 +100,7 @@ class FreestyleRewardSystem(RewardFunction[Any, GameState, float]):
         initial_state: GameState,
         shared_info: Dict[str, Any],
     ) -> None:
+        self._episode_counted = False
         self.general.reset(initial_state)
         self.movement.reset(initial_state)
         self.freestyle.reset(initial_state)
@@ -138,6 +147,13 @@ class FreestyleRewardSystem(RewardFunction[Any, GameState, float]):
             for aid_ev in ev_dict.values():
                 for k, v in aid_ev.items():
                     ev_totals[k] = ev_totals.get(k, 0) + int(v)
+
+        event_bus.publish(state, mov_events, fs_events)
+        terminated = any(is_terminated.values())
+        truncated = any(is_truncated.values())
+        if (terminated or truncated) and not getattr(self, "_episode_counted", False):
+            event_bus.publish_game(shared_info, terminated)
+            self._episode_counted = True
 
         # Compute raw weighted individual rewards & zero-sum subtotals
         raw_total: Dict[Any, float] = {}
