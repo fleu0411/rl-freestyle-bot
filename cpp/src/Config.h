@@ -132,6 +132,10 @@ struct KitConfig {
 
     // Nexto fine-tuning mode
     bool nexto_mode = false;
+    std::string reward_mode = "nexto";
+    float frozen_nexto_opponent_chance = 0.0f;
+    int64_t freestyle_ramp_steps = 1000000000LL;
+    float freestyle_start_scale = 0.15f;
     std::string nexto_weights_path = "models/nexto/nexto-model.pt";
     int64_t critic_warmup_steps = 100000000;
     float critic_warmup_lr = 3e-4f;
@@ -315,6 +319,10 @@ struct KitConfig {
                     else if (key == "weights_path") nexto_weights_path = val;
                     else if (key == "critic_warmup_steps") critic_warmup_steps = std::stoll(val);
                     else if (key == "critic_warmup_lr") critic_warmup_lr = std::stof(val);
+                    else if (key == "reward_mode") reward_mode = val;
+                    else if (key == "frozen_nexto_opponent_chance") frozen_nexto_opponent_chance = std::stof(val);
+                    else if (key == "freestyle_ramp_steps") freestyle_ramp_steps = std::stoll(val);
+                    else if (key == "freestyle_start_scale") freestyle_start_scale = std::stof(val);
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {
                         if (key == "enabled") curriculum.enabled = ParseBool(val);

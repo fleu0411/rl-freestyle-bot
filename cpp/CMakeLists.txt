@@ -63,3 +63,10 @@ target_include_directories(eval_nexto_vs_baseline PRIVATE
     ${TORCH_INCLUDE_DIRS}
 )
 target_link_libraries(eval_nexto_vs_baseline PRIVATE GigaLearnCPP ${TORCH_LIBRARIES})
+
+# Coconut-style zero-sum reward tests
+add_executable(test_coconut_rewards
+    tests/test_coconut_rewards.cpp
+)
+target_include_directories(test_coconut_rewards PRIVATE src)
+target_link_libraries(test_coconut_rewards PRIVATE GigaLearnCPP)

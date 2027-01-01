@@ -1,0 +1,82 @@
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+index 3403450..c80e9f3 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+@@ -143,6 +143,19 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
+ 		versionMgr->LoadVersions(models, totalTimesteps);
+ 	}
+ 
++	// Optional frozen external opponent (e.g. the original Nexto) loaded from FROZEN_OPPONENT_DIR.
++	// Used as the opponent in FROZEN_OPPONENT_CHANCE of games (env vars), independent of old versions.
++	if (!config.renderMode) {
++		const char* frozenDir = std::getenv("FROZEN_OPPONENT_DIR");
++		const char* frozenChanceStr = std::getenv("FROZEN_OPPONENT_CHANCE");
++		if (frozenDir && std::filesystem::exists(std::filesystem::path(frozenDir) / "POLICY.lt")) {
++			frozenOpponent = new PolicyVersion{ 0, ppo->GetPolicyModels().CloneAll() };
++			frozenOpponent->models.Load(frozenDir, false, false);
++			frozenOpponentChance = frozenChanceStr ? std::stof(frozenChanceStr) : 0.25f;
++			RG_LOG("Frozen opponent loaded from " << frozenDir << " (chance " << frozenOpponentChance << ")");
++		}
++	}
++
+ 	if (config.sendMetrics && !config.renderMode) {
+ 		if (!runID.empty())
+ 			RG_LOG("\tRun ID: " << runID);
+@@ -521,18 +534,28 @@ void GGL::Learner::Start() {
+ 			for (int i = 0; i < numPlayers; i++)
+ 				newPlayerIndices.push_back(i);
+ 
+-			if (config.trainAgainstOldVersions) {
+-				RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
+-				bool shouldTrainAgainstOld =
+-					(RocketSim::Math::RandFloat() < config.trainAgainstOldChance)
+-					&& !versionMgr->versions.empty()
+-					&& !render;
++			{
++				const float oppRoll = RocketSim::Math::RandFloat();
++				const bool frozenPossible = frozenOpponent != NULL && !render;
++				bool shouldTrainAgainstFrozen = frozenPossible && oppRoll < frozenOpponentChance;
++				bool shouldTrainAgainstOld = false;
++				if (!shouldTrainAgainstFrozen && config.trainAgainstOldVersions) {
++					RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
++					shouldTrainAgainstOld =
++						(oppRoll < (frozenPossible ? frozenOpponentChance : 0.0f) + config.trainAgainstOldChance)
++						&& !versionMgr->versions.empty()
++						&& !render;
++				}
+ 
+-				if (shouldTrainAgainstOld) {
+-					// Set up training against old versions
++				if (shouldTrainAgainstFrozen || shouldTrainAgainstOld) {
++					// Set up training against old versions or the frozen external opponent
+ 
+-					int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
+-					oldVersion = &versionMgr->versions[oldVersionIdx];
++					if (shouldTrainAgainstFrozen) {
++						oldVersion = frozenOpponent;
++					} else {
++						int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
++						oldVersion = &versionMgr->versions[oldVersionIdx];
++					}
+ 
+ 					Team oldVersionTeam = Team(RocketSim::Math::RandInt(0, 2)); 
+ 					
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
+index c4ebe7c..2ce0e2d 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "../../private/GigaLearnCPP/PolicyVersionManager.h"
+ 
+ #include <RLGymCPP/EnvSet/EnvSet.h>
+ #include "Util/MetricSender.h"
+@@ -19,6 +20,8 @@ namespace GGL {
+ 
+ 		class PPOLearner* ppo;
+ 		class PolicyVersionManager* versionMgr;
++		PolicyVersion* frozenOpponent = NULL;
++		float frozenOpponentChance = 0.0f;
+ 
+ 		RLGC::EnvCreateFn envCreateFn;
+ 		MetricSender* metricSender;

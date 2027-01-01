@@ -1,52 +1,53 @@
 # ============================================================================
-# RL Freestyle Bot Training Kit - Master Configuration
+# RL Freestyle Bot Training Kit - Master Configuration (Zero-Sum League Edition)
 # ============================================================================
-# Edit any reward weight, curriculum stage, or training hyperparameter here.
-# All changes take effect the next time you start or resume training.
 
 paths:
   collision_meshes: "collision_meshes"
   checkpoints_dir: "checkpoints"
-  data_dir: "data"
+  checkpoints_cpp_dir: "checkpoints_nexto_ft"
+  data_dir: "data_nexto_ft"
 
 environment:
-  # 1v1 is strongly recommended for freestyle + SSL mechanics on a single GPU.
   team_size: 1
   spawn_opponents: true
-  # Tick skip 8 = 15 decisions/sec (standard for top RLGym bots like Nexto/Seer).
   action_repeat: 8
   no_touch_timeout_seconds: 25.0
   game_timeout_seconds: 180.0
   rlbot_delay: true
 
 ppo:
-  # Tuned for i7-14700K (20 cores) + RTX 4070 (12 GB VRAM) + 32 GB RAM.
-  # Lower n_proc to 8-12 if you want to play other games while training.
+  reward_mode: "coconut_style"
   n_proc: 20
   min_inference_size: 80
   device: "auto"
   timestep_limit: 5000000000
-  ts_per_iteration: 100000
+  ts_per_iteration: 200000
   exp_buffer_size: 300000
-  ppo_batch_size: 50000
-  ppo_minibatch_size: 25000
+  ppo_batch_size: 200000
+  ppo_minibatch_size: 50000
   ppo_epochs: 3
-  ppo_ent_coef: 0.01
-  ppo_clip_range: 0.2
-  # High gamma (~0.992) gives ~8s lookahead at tick_skip=8 for wall->reset->goal plays.
+  ppo_ent_coef: 0.003
+  ppo_clip_range: 0.1
   gae_gamma: 0.992
   gae_lambda: 0.95
-  policy_lr: 0.0002
-  critic_lr: 0.0002
-  # Larger 3x512 network for high-level mechanics + game sense.
+  policy_lr: 0.00002
+  critic_lr: 0.00015
+  cosine_lr_enabled: false
+  cosine_lr_min: 0.00005
+  cosine_lr_period_ts: 1000000000
   policy_layer_sizes: [512, 512, 512]
   critic_layer_sizes: [512, 512, 512]
   standardize_obs: false
   standardize_returns: true
-  save_every_ts: 2000000
+  save_every_ts: 10000000
   n_checkpoints_to_keep: 15
   random_seed: 42
-  # Weights & Biases is OFF by default. Local dashboard runs at http://localhost:8765
+  # League self-play against frozen past checkpoints (80% latest, 20% league)
+  train_against_old_versions: true
+  train_against_old_chance: 0.15
+  league_ts_per_version: 50000000
+  league_max_old_versions: 32
   log_to_wandb: false
   wandb_project_name: "rl-freestyle-bot"
 
@@ -56,148 +57,115 @@ dashboard:
   port: 8765
 
 # ============================================================================
-# Staged Curriculum (automatically advances based on cumulative timesteps)
+# 1B-Step Staged Curriculum (real 1v1 from step 0, targeted drills only where needed)
 # ============================================================================
 curriculum:
   enabled: true
-  # Timestep thresholds (total env steps across all workers)
-  stage_2_start_ts: 25000000     # ~25M steps: introduce aerials & wall setups
-  stage_3_start_ts: 100000000    # ~100M steps: heavy freestyle + multi-reset drills
-  stage_4_start_ts: 350000000    # ~350M steps: SSL competitive 1v1 + freestyle drills
-  # Scenario probability mix per stage (must sum roughly to 1.0; normalized automatically)
+  stage_2_start_ts: 1000000000    # 1B: introduce wall-pop & aerial drills
+  stage_3_start_ts: 2000000000    # 2B: advanced freestyle + league mix
+  stage_4_start_ts: 3000000000    # 3B+: full competitive 1v1 + freestyle
   stages:
+    # Every stage uses the same mix: 60% kickoff, 12% ground dribble recovery, 28% wall/air drills.
     stage_1_ground_and_movement:
-      kickoff: 0.55
-      ground_dribble_recovery: 0.30
-      wall_roll_setup: 0.15
-      wall_under_ball: 0.00
-      air_dribble_setup: 0.00
-      high_aerial_reset: 0.00
+      kickoff: 0.60
+      ground_dribble_recovery: 0.12
+      wall_roll_setup: 0.08
+      wall_under_ball: 0.07
+      air_dribble_setup: 0.07
+      high_aerial_reset: 0.06
     stage_2_aerials_and_walls:
-      kickoff: 0.35
-      ground_dribble_recovery: 0.15
-      wall_roll_setup: 0.25
-      wall_under_ball: 0.15
-      air_dribble_setup: 0.10
-      high_aerial_reset: 0.00
+      kickoff: 0.60
+      ground_dribble_recovery: 0.12
+      wall_roll_setup: 0.08
+      wall_under_ball: 0.07
+      air_dribble_setup: 0.07
+      high_aerial_reset: 0.06
     stage_3_freestyle_focus:
-      kickoff: 0.25
-      ground_dribble_recovery: 0.05
-      wall_roll_setup: 0.20
-      wall_under_ball: 0.15
-      air_dribble_setup: 0.20
-      high_aerial_reset: 0.15
+      kickoff: 0.60
+      ground_dribble_recovery: 0.12
+      wall_roll_setup: 0.08
+      wall_under_ball: 0.07
+      air_dribble_setup: 0.07
+      high_aerial_reset: 0.06
     stage_4_ssl_complete:
-      kickoff: 0.65
-      ground_dribble_recovery: 0.05
-      wall_roll_setup: 0.10
-      wall_under_ball: 0.05
-      air_dribble_setup: 0.08
-      high_aerial_reset: 0.07
+      kickoff: 0.60
+      ground_dribble_recovery: 0.12
+      wall_roll_setup: 0.08
+      wall_under_ball: 0.07
+      air_dribble_setup: 0.07
+      high_aerial_reset: 0.06
 
-# ============================================================================
-# Reward Annealing & Blending
-# ============================================================================
 reward_schedule:
-  # Zero-sum / opponent-aware blending (0.0 = purely individual, 1.0 = full zero-sum)
-  # 0.35 gives strong competitive awareness without killing cooperative freestyle shaping early.
-  zero_sum_opponent_weight: 0.35
-  # Dense shaping rewards (touch, speed, boost) gently anneal down to min_factor
-  # over anneal_end_ts timesteps so winning/goals + clean mechanics dominate late.
-  anneal_enabled: true
+  zero_sum_opponent_weight: 1.00
+  anneal_enabled: false
   anneal_start_ts: 50000000
   anneal_end_ts: 500000000
-  shaping_min_factor: 0.35
+  shaping_min_factor: 1.00
 
-# ============================================================================
-# Space Awareness (Freestyle when you have space, play safe under pressure)
-# ============================================================================
 space_awareness:
   enabled: true
-  # Opponent closer than pressure_dist_uu => high pressure (space = 0.0)
   pressure_dist_uu: 1100.0
-  # Opponent farther than free_space_dist_uu => full space (space = 1.0)
   free_space_dist_uu: 2600.0
-  # Minimum freestyle multiplier even under pressure (so it never completely forgets aerials)
   min_freestyle_mult: 0.25
-  # Maximum freestyle multiplier when wide open with space
   max_freestyle_mult: 1.50
-  # Multiplier for safe clears/shots/challenges when under pressure
   pressure_safe_mult: 1.60
 
 # ============================================================================
-# Reward & Penalty Weights (all easily editable here)
+# Clean-Room Zero-Sum Reward Weights (all positive rewards require ball involvement)
 # ============================================================================
 rewards:
-  # --- General SSL Foundation ---
-  goal_scored: 12.0               # Scoring a goal (+12) / conceding (-12)
-  velocity_ball_to_goal: 0.35     # Moving the ball toward opponent's net (annealed)
-  touch_quality: 0.45             # Strong, purposeful touches (scales with height & impulse, anti-spam cooldown)
-  boost_pickup: 0.25              # Collecting small/big boost pads efficiently
-  boost_discipline: 0.04          # Small bonus for keeping usable boost reserve (discourages wasting boost)
-  demo_opponent: 2.5              # Demolishing an opponent (+2.5) / getting demoed (-2.5)
-  bump_opponent: 0.30             # Meaningful physical bump on opponent
-  kickoff_speedflip: 0.40         # Fast, supersonic first-touch/boost-efficient kickoff approach
-  shadow_positioning: 0.06        # Staying goal-side / shadow defending when opponent has possession
-  safe_clear_under_pressure: 0.65 # Clearing/shooting quickly when opponent is close (boosted by pressure)
-  idle_penalty: -0.05             # Penalty per step for standing still / camping
+  # Core 1v1 & Potential Shaping
+  goal: 130.0                    # +130 goal scored / -130 conceded (zero-sum)
+  goal_potential: 6.0             # Potential-based goal-view solid angle shaping (non-farmable)
+  vel_ball_to_goal: 2.0           # Ball velocity toward opponent net
+  contact_quality: 12.0           # Strong purposeful touches toward net (soft wheel touches discounted)
+  speed_toward_ball: 0.35         # Moving toward ball when contesting/attacking; adds attacking pace, small hesitation penalty near ball
+  face_ball: 0.08                 # Small nose-toward-ball alignment within 3000 uu
+  possession_carry: 0.45          # Generic close-control ground pushing toward opponent net (reduced so roof carries pay more)
+  roof_dribble: 14.0              # Sustained ball balance on hood/roof while advancing toward opponent net (capped, grows with carry duration)
+  kickoff: 25.0                   # Once per kickoff: fast first touch and winning the first contest
 
-  # --- Movement Mechanics & Fast Recoveries ---
-  wave_dash: 0.30                 # Flipping into the ground and gaining instant horizontal speed
-  zap_dash: 0.30                  # Front-wheel bounce into fast ground dash off landing
-  wall_dash: 1.40                 # Rapid dash while driving on the side/back wall for speed
-  chain_dash: 1.80                # Performing 2+ dashes in quick succession (wall or ground chain)
-  half_flip: 0.90                 # Fast backward-to-forward flip-cancel recovery turn
-  fast_recovery: 0.35             # Landing wheels-down aligned with velocity after airborne play
-  supersonic_speed: 0.04          # Maintaining high speed while moving toward ball/play (annealed)
+  # Contact-gated shooting and defense
+  shot_on_target: 30.0            # Hard touch that sends ball on a trajectory into opponent goal (deduplicated)
+  defensive_clear: 24.0           # Own-half touch clearing an incoming threat; extra for on-target saves
 
-  # --- Freestyle Mechanics (amplified by Space Awareness when opponent is far) ---
-  wall_takeoff: 0.60              # Base reward: touch ball on wall, jump off after it, stay close in air
-  wall_takeoff_air_touch: 1.20    # Extra bonus for touching the ball again in the air after that takeoff
-  empty_wall_jump: -0.25          # Jumping off a high wall far from the ball with no following touch
-  air_touch: 0.70                 # Controlled touches while both car & ball are well off the ground
-  air_dribble: 0.30               # Sustained airborne control: staying close under/behind ball moving toward net
-  flip_reset: 6.00                # Regaining flip mid-air via 4-wheel ball contact (huge milestone!)
-  multi_reset_bonus: 5.00         # Extra escalating bonus per additional reset in the same airborne play (2x, 3x, 4x+)
-  flip_after_reset: 2.20          # Actually using the reset flip to hit/scoop the ball (prevents useless resets)
-  musty_flick: 3.50               # Backflip scoop touch from below/behind ball generating strong forward/upward pop
-  maktuf_reset: 4.00              # Upside-down/side-roll scoop reset with strong upward/forward ball lift
-  arsenal_reset: 3.20             # Nose-down underside pop reset under the ball while airborne
-  combo_dribble_reset: 3.00       # Flip reset during or within 1 second of a sustained air dribble
-  combo_takeoff_dribble: 0.80     # Strict wall takeoff followed by a sustained air dribble (annealed)
-  combo_takeoff_chain: 4.00       # Wall takeoff -> air dribble -> flip reset in one airborne possession
-  freestyle_goal_bonus: 8.00      # Massive bonus for scoring within 4s of an air dribble, reset, or musty!
+  # Economy, Physical & Defense
+  boost_economy: 1.0              # Boost pickup minus waste far from ball (no hold-boost bonus, no supersonic penalty)
+  demo_attack: 6.0                # Victim-gated demos & near-play attacking bumps
+  shadow_defense: 16.0            # Full-field potential shaping: get between ball and own net during counters
+  recover_1v1: 1.5                # Wheels-down recovery facing play after airborne ball interaction
 
-# ============================================================================
-# Periodic Self-Play / Checkpoint League Evaluation
-# ============================================================================
+  # Contact-Gated Aerial & Freestyle Mechanics
+  aerial_touch: 6.0               # Airborne ball touch scaling with height & air distance
+  air_dribble: 5.5                # Touch-gated airborne carry & follow-up touches toward net
+  flip_reset_gated: 14.0          # ZERO on obtain; pays ONLY when reset flip is used on ball toward net
+  flick: 12.0                     # Dodge flick off a real roof carry launching ball toward net (more after longer carry / on target)
+  pressure_flick: 10.0            # Extra bonus for flicking over a nearby defender (<1300 uu)
+  musty_flick: 6.0                # Backflip scoop touch launching ball toward net
+  wall_pop_setup: 6.0             # Wall ball-touch popping up & infield + follow-up air touch bonus
+  chain_dash_progress: 0.8        # Real wave/wall dash ONLY when advancing toward ball (capped 4/ep)
+  speed_flip: 7.0                 # Dodge/half-flip that adds >300 uu/s toward ball (or own goal side when recovering), >800 uu from ball, from floor; 1.5 s cooldown; small penalty for unrecovered roof landing
+  empty_wall_jump: -1.0           # Penalty for jumping off high wall far from ball
+
 league_eval:
   enabled: true
-  eval_every_checkpoints: 2
-  matches_per_opponent: 3
-  max_opponents_to_test: 4
-  match_duration_seconds: 120.0
-  elo_k_factor: 24.0
+  eval_every_steps: 50000000
+  matches_per_opponent: 10
+  match_duration_seconds: 60.0
 
-# ============================================================================
-# RLBot v5 Inference Settings
-# ============================================================================
 rlbot:
-  bot_name: "FreestyleRL"
+  bot_name: "Fleu Bot"
   agent_id: "fleu0411/rl-freestyle-bot"
   deterministic: true
   auto_reload_seconds: 60
 
-# ============================================================================
-# Wall Takeoff Detection
-# ============================================================================
-config_version: "1.0.1"
+config_version: "2.0.0"
 wall_takeoff_detection:
-  window_seconds: 1.0             # Whole takeoff, from wall touch to confirmed flight
-  jump_after_touch_seconds: 0.5   # Car must jump off the wall within this time after touching
-  follow_seconds: 0.4             # Continuous time spent airborne close to the ball
+  window_seconds: 1.0
+  jump_after_touch_seconds: 0.5
+  follow_seconds: 0.4
   follow_distance_uu: 400.0
   cooldown_seconds: 1.5
   empty_jump_distance_uu: 800.0
-  empty_jump_grace_seconds: 0.6   # Time allowed to touch the ball or land before penalizing
-  empty_jump_min_height_uu: 350.0 # Lower exits are treated as normal recoveries
+  empty_jump_grace_seconds: 0.6
+  empty_jump_min_height_uu: 350.0

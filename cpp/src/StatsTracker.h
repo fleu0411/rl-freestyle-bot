@@ -66,6 +66,31 @@ struct StatsTracker {
     std::atomic<int64_t> combo_takeoff_chain{0};
     std::atomic<int64_t> freestyle_goal{0};
     std::atomic<int64_t> goals{0};
+    std::atomic<int64_t> ball_touches{0};
+    std::atomic<int64_t> ground_dribbles{0};
+    std::atomic<int64_t> roof_dribbles{0};
+    std::atomic<int64_t> roof_dribble_steps{0};
+    std::atomic<int64_t> ground_pushes{0};
+    std::atomic<int64_t> flicks{0};
+    std::atomic<int64_t> saves_clears{0};
+    std::atomic<int64_t> wall_touches{0};
+    std::atomic<int64_t> aerial_touches{0};
+    std::atomic<int64_t> air_dribble_touches{0};
+    std::atomic<int64_t> speed_flips{0};
+    std::atomic<int64_t> kickoff_speedflips{0};
+    std::atomic<int64_t> kickoff_first_touch_count{0};
+    std::atomic<double> kickoff_first_touch_time_sum{0.0};
+    std::atomic<double> current_lr{0.0002};
+    static constexpr int kRewardShareTerms = 25;
+    std::atomic<double> reward_abs_sum[kRewardShareTerms] = {};
+    int64_t prev_ball_touches = 0;
+    int64_t prev_empty_wall_jump = 0;
+
+    void AddRewardShareSample(int idx, double absVal) {
+        if (idx >= 0 && idx < kRewardShareTerms && absVal > 0.0) {
+            AddAtomicDouble(reward_abs_sum[idx], absVal);
+        }
+    }
 
     // Game counters
     std::atomic<int64_t> games{0};
@@ -151,6 +176,13 @@ struct StatsTracker {
                 combo_takeoff_dribble.store(e.value("combo_takeoff_dribble", 0LL));
                 combo_takeoff_chain.store(e.value("combo_takeoff_chain", 0LL));
                 freestyle_goal.store(e.value("freestyle_goal", 0LL));
+                ball_touches.store(e.value("ball_touches", 0LL));
+                ground_dribbles.store(e.value("ground_dribbles", 0LL));
+                roof_dribbles.store(e.value("roof_dribbles", 0LL));
+                roof_dribble_steps.store(e.value("roof_dribble_steps", 0LL));
+                ground_pushes.store(e.value("ground_pushes", 0LL));
+                flicks.store(e.value("flicks", 0LL));
+                saves_clears.store(e.value("saves_clears", 0LL));
             }
             if (j.contains("games")) {
                 auto& g = j["games"];
@@ -167,7 +199,7 @@ struct StatsTracker {
             prev_flip_resets = flip_resets.load();
             prev_air_touches = air_touches.load();
             prev_wall_takeoffs = wall_takeoffs.load();
-            prev_dashes = wave_dash.load() + zap_dash.load() + wall_dash.load() + chain_dash.load();
+            prev_dashes = wave_dash.load() + wall_dash.load() + chain_dash.load();
             prev_goals = goals.load();
         } catch (...) {}
     }
@@ -209,7 +241,7 @@ struct StatsTracker {
         int64_t tot_zap = zap_dash.load(std::memory_order_relaxed);
         int64_t tot_wdash = wall_dash.load(std::memory_order_relaxed);
         int64_t tot_chain = chain_dash.load(std::memory_order_relaxed);
-        int64_t tot_dashes = tot_wave + tot_zap + tot_wdash + tot_chain;
+        int64_t tot_dashes = tot_wave + tot_wdash + tot_chain;
         int64_t tot_goals = goals.load(std::memory_order_relaxed);
         int64_t tot_games = games.load(std::memory_order_relaxed);
 
@@ -218,6 +250,47 @@ struct StatsTracker {
         int64_t d_wall = tot_wall - prev_wall_takeoffs; prev_wall_takeoffs = tot_wall;
         int64_t d_dashes = tot_dashes - prev_dashes; prev_dashes = tot_dashes;
         int64_t d_goals = tot_goals - prev_goals; prev_goals = tot_goals;
+        int64_t tot_touches = ball_touches.load(std::memory_order_relaxed);
+        int64_t d_touches = tot_touches - prev_ball_touches; prev_ball_touches = tot_touches;
+        int64_t tot_ewj = empty_wall_jump.load(std::memory_order_relaxed);
+        int64_t d_ewj = tot_ewj - prev_empty_wall_jump; prev_empty_wall_jump = tot_ewj;
+
+        static constexpr const char* kTermNames[kRewardShareTerms] = {
+            "goal", "goal_potential", "vel_ball_to_goal", "contact_quality",
+            "speed_toward_ball", "face_ball", "possession_carry", "boost_economy",
+            "demo_attack", "shadow_defense", "recover_1v1", "aerial_touch",
+            "air_dribble", "flip_reset_gated", "flick", "pressure_flick",
+            "musty_flick", "wall_pop_setup", "chain_dash_progress", "empty_wall_jump",
+            "shot_on_target", "defensive_clear", "kickoff", "roof_dribble",
+            "speed_flip"
+        };
+        double term_vals[kRewardShareTerms];
+        double total_abs = 0.0;
+        for (int k = 0; k < kRewardShareTerms; ++k) {
+            term_vals[k] = reward_abs_sum[k].exchange(0.0, std::memory_order_relaxed);
+            total_abs += term_vals[k];
+        }
+        nlohmann::json reward_shares = nlohmann::json::object();
+        nlohmann::json reward_alarms = nlohmann::json::array();
+        if (total_abs > 1e-9) {
+            for (int k = 0; k < kRewardShareTerms; ++k) {
+                double pct = (term_vals[k] / total_abs) * 100.0;
+                reward_shares[kTermNames[k]] = std::round(pct * 100.0) / 100.0;
+                // Alarm if any single non-goal reward exceeds 30% of total absolute reward
+                if (k != 0 && pct > 30.0) {
+                    reward_alarms.push_back(
+                        std::string("non_goal_share_over_30pct:") + kTermNames[k] + "=" + std::to_string((int)std::round(pct)) + "%"
+                    );
+                }
+            }
+        }
+        double dm = std::max(0.001, (double)delta_ts / 1e6);
+        if (delta_ts >= 500000 && (double)d_dashes / dm > 500.0 && (double)d_touches / dm < 200.0) {
+            reward_alarms.push_back("dash_explosion_without_touches");
+        }
+        if (delta_ts >= 500000 && (double)d_ewj / dm > 500.0 && (double)d_touches / dm < 200.0) {
+            reward_alarms.push_back("empty_wall_jump_explosion_without_touches");
+        }
 
         double epoch_now = std::chrono::duration<double>(
             std::chrono::system_clock::now().time_since_epoch()
@@ -247,6 +320,10 @@ struct StatsTracker {
             {"curriculum_stage", stage},
             {"curriculum_label", CurriculumConfig::StageLabel(stage)},
             {"avg_reward", std::round(avg_reward * 10000.0) / 10000.0},
+            {"current_lr", current_lr.load(std::memory_order_relaxed)},
+            {"reward_mode", cfg.reward_mode},
+            {"reward_shares", reward_shares},
+            {"reward_alarms", reward_alarms},
             {"avg_car_speed", std::round(avg_speed * 10.0) / 10.0},
             {"avg_ball_height", std::round(avg_ball_z * 10.0) / 10.0},
             {"latest_checkpoint", latest_ckpt},
@@ -273,13 +350,27 @@ struct StatsTracker {
                 {"combo_takeoff_dribble", combo_takeoff_dribble.load(std::memory_order_relaxed)},
                 {"combo_takeoff_chain", combo_takeoff_chain.load(std::memory_order_relaxed)},
                 {"freestyle_goal", freestyle_goal.load(std::memory_order_relaxed)},
+                {"ball_touches", ball_touches.load(std::memory_order_relaxed)},
+                {"ground_dribbles", ground_dribbles.load(std::memory_order_relaxed)},
+                {"roof_dribbles", roof_dribbles.load(std::memory_order_relaxed)},
+                {"roof_dribble_steps", roof_dribble_steps.load(std::memory_order_relaxed)},
+                {"ground_pushes", ground_pushes.load(std::memory_order_relaxed)},
+                {"flicks", flicks.load(std::memory_order_relaxed)},
+                {"saves_clears", saves_clears.load(std::memory_order_relaxed)},
+                {"wall_touches", wall_touches.load(std::memory_order_relaxed)},
+                {"aerial_touches", aerial_touches.load(std::memory_order_relaxed)},
+                {"air_dribble_touches", air_dribble_touches.load(std::memory_order_relaxed)},
+                {"speed_flips", speed_flips.load(std::memory_order_relaxed)},
+                {"kickoff_speedflips", kickoff_speedflips.load(std::memory_order_relaxed)},
+                {"kickoff_avg_first_touch_s", kickoff_first_touch_count.load() > 0 ? std::round(kickoff_first_touch_time_sum.load() / (double)kickoff_first_touch_count.load() * 1000.0) / 1000.0 : 0.0},
+                {"flip_resets", flip_resets.load(std::memory_order_relaxed)},
             }},
             {"persistent_counters", true},
             {"games", games_obj},
             {"games_played", tot_games},
             {"tracked_goals", tot_goals},
             {"goals_per_game", tot_games > 0 ? std::round(((double)tot_goals / (double)tot_games) * 1000.0) / 1000.0 : 0.0},
-            {"detector_version", "1.0.1-cpp"},
+            {"detector_version", "2.0.0-coconut-cpp"},
             {"recent", {
                 {"flip_resets", d_resets},
                 {"air_touches", d_air},
@@ -312,6 +403,9 @@ struct StatsTracker {
                   << " | WallTakeoffs: " << tot_wall
                   << " | Resets: " << tot_resets
                   << " | Mustys: " << musty.load(std::memory_order_relaxed)
+                  << " | Touches: " << ball_touches.load(std::memory_order_relaxed)
+                  << " | Dribbles: " << ground_dribbles.load(std::memory_order_relaxed)
+                  << " | Flicks: " << flicks.load(std::memory_order_relaxed)
                   << " | Dashes: " << tot_dashes
                   << std::endl;
     }

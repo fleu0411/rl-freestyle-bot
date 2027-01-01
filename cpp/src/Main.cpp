@@ -21,6 +21,7 @@
 #include "NextoModel.h"
 #include "NextoObs.h"
 #include "NextoReward.h"
+#include "ZeroSumSoccerRewards.h"
 #include "Config.h"
 #include "CurriculumStateSetter.h"
 #include "StatsTracker.h"
@@ -99,7 +100,9 @@ EnvCreateResult EnvCreateFunc(int index) {
         new NoTouchCondition(g_cfg.no_touch_timeout_seconds),
         new GameTimeoutCondition(g_cfg.game_timeout_seconds),
     };
-    if (g_cfg.nexto_mode) {
+    if (g_cfg.nexto_mode && g_cfg.reward_mode == "coconut_style") {
+        result.rewards = { { new ZeroSumSoccerRewardSystem(g_cfg, &g_stats, metaPtr), 1.0f } };
+    } else if (g_cfg.nexto_mode) {
         result.rewards = {
             { new NextoFineTuneReward(g_cfg, &g_stats, metaPtr), 1.0f }
         };
