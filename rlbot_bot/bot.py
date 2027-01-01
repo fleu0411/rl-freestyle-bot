@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.checkpoint_utils import PolicyRunner, find_latest_checkpoint
 from src.gigalearn_inference import (
     GigaLearnPolicyRunner,
+    build_nexto_obs,
     build_rlgc_default_obs,
     get_rlgc_action_mask,
 )
@@ -258,6 +259,9 @@ class FreestyleRLBot(Bot):
         self.checkpoints_cpp_dir = resolve_project_path(
             self.cfg.get("paths", {}).get("checkpoints_cpp_dir", "checkpoints_cpp")
         )
+        self.checkpoints_nexto_dir = resolve_project_path(
+            self.cfg.get("paths", {}).get("checkpoints_nexto_dir", "checkpoints_nexto")
+        )
         self.prev_action_vec = np.zeros(8, dtype=np.float32)
 
         self.runner: Optional[PolicyRunner] = None
@@ -274,7 +278,11 @@ class FreestyleRLBot(Bot):
         if not force and (now - self.last_reload_check) < self.reload_interval:
             return
         self.last_reload_check = now
-        latest = find_latest_checkpoint(self.checkpoints_cpp_dir) or find_latest_checkpoint(self.checkpoints_dir)
+        latest = (
+            find_latest_checkpoint(self.checkpoints_nexto_dir)
+            or find_latest_checkpoint(self.checkpoints_cpp_dir)
+            or find_latest_checkpoint(self.checkpoints_dir)
+        )
         if latest is None:
             if force:
                 print(
@@ -309,13 +317,22 @@ class FreestyleRLBot(Bot):
 
         gs = packet_to_game_state(packet, self.converter)
         if isinstance(self.runner, GigaLearnPolicyRunner):
-            obs = build_rlgc_default_obs(self.index, gs, prev_action=self.prev_action_vec)
+            if getattr(self.runner, "obs_mode", "default") == "nexto":
+                obs = build_nexto_obs(
+                    self.index,
+                    gs,
+                    prev_action=self.prev_action_vec,
+                    lim_players=getattr(self.runner, "lim_players", 2),
+                )
+                mask = None
+            else:
+                obs = build_rlgc_default_obs(self.index, gs, prev_action=self.prev_action_vec)
+                mask = get_rlgc_action_mask(gs.cars[self.index], self.runner.action_masks)
             if obs.shape[0] != self.runner.obs_dim:
                 fixed = np.zeros(self.runner.obs_dim, dtype=np.float32)
                 n = min(obs.shape[0], self.runner.obs_dim)
                 fixed[:n] = obs[:n]
                 obs = fixed
-            mask = get_rlgc_action_mask(gs.cars[self.index], self.runner.action_masks)
             action_idx = self.runner.act(obs, action_mask=mask)
             action_vec = self.runner.lookup_table[action_idx]
             self.prev_action_vec = np.asarray(action_vec, dtype=np.float32).copy()

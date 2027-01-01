@@ -97,3 +97,56 @@ def test_load_real_gigalearn_checkpoint_if_present():
     assert mask[idx]
     ctrl = action_vector_to_controller(runner.lookup_table[idx])
     assert -1.0 <= ctrl.throttle <= 1.0
+
+
+def test_nexto_obs_and_policy_runner(tmp_path):
+    from pathlib import Path
+    import numpy as np
+    from rlgym.rocket_league import common_values
+    from rlgym.rocket_league.api import Car, GameState, PhysicsObject
+    from src.gigalearn_inference import GigaLearnPolicyRunner, build_nexto_obs
+
+    gs = GameState()
+    gs.boost_pad_timers = np.zeros(len(common_values.BOOST_LOCATIONS), dtype=np.float32)
+    ball = PhysicsObject()
+    ball.position = np.array([100.0, 200.0, 93.0], dtype=np.float32)
+    ball.linear_velocity = np.array([50.0, -30.0, 0.0], dtype=np.float32)
+    ball.angular_velocity = np.zeros(3, dtype=np.float32)
+    gs.ball = ball
+
+    cars = {}
+    for idx, team in ((0, common_values.BLUE_TEAM), (1, common_values.ORANGE_TEAM)):
+        c = Car()
+        c.team_num = team
+        c.boost_amount = 33.0
+        c.on_ground = True
+        c.has_jumped = False
+        c.has_flipped = False
+        c.demo_respawn_timer = 0.0
+        p = PhysicsObject()
+        p.position = np.array([0.0, -2000.0 if idx == 0 else 2000.0, 17.0], dtype=np.float32)
+        p.linear_velocity = np.array([0.0, 500.0 if idx == 0 else -500.0, 0.0], dtype=np.float32)
+        p.angular_velocity = np.zeros(3, dtype=np.float32)
+        p.euler_angles = np.array([0.0, np.pi / 2 if idx == 0 else -np.pi / 2, 0.0], dtype=np.float32)
+        c.physics = p
+        cars[idx] = c
+    gs.cars = cars
+
+    obs_blue = build_nexto_obs(0, gs, prev_action=np.zeros(8, dtype=np.float32), lim_players=2)
+    obs_orange = build_nexto_obs(1, gs, prev_action=np.zeros(8, dtype=np.float32), lim_players=2)
+    assert obs_blue.shape == (957,)
+    assert obs_orange.shape == (957,)
+    assert np.isfinite(obs_blue).all() and np.isfinite(obs_orange).all()
+    # Self flags in q: IS_SELF=1, IS_MATE=1, IS_OPP=0
+    assert obs_blue[0] == 1.0 and obs_blue[1] == 1.0 and obs_blue[2] == 0.0
+    assert obs_orange[0] == 1.0 and obs_orange[1] == 1.0 and obs_orange[2] == 0.0
+
+    # If C++ test_nexto_parity saved /tmp/nexto_save_test/POLICY.lt, verify pure-Python loader auto-detects & runs it!
+    saved = Path("/tmp/nexto_save_test")
+    if (saved / "POLICY.lt").exists():
+        runner = GigaLearnPolicyRunner(saved, device="cpu", deterministic=True)
+        assert runner.obs_mode == "nexto"
+        assert runner.action_masking is False
+        assert runner.obs_dim == 957
+        act = runner.act(obs_blue)
+        assert 0 <= act < 90

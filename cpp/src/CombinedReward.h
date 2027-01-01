@@ -27,7 +27,7 @@ public:
     // Cached weights for fast hot-loop access
     float w_goal_scored, w_vel_ball_to_goal, w_touch_quality, w_boost_pickup, w_boost_discipline;
     float w_demo_opponent, w_bump_opponent, w_kickoff_speedflip, w_shadow_positioning;
-    float w_safe_clear, w_idle_penalty;
+    float w_safe_clear, w_dribble_to_goal, w_flick_shot, w_idle_penalty;
     float w_wave_dash, w_zap_dash, w_wall_dash, w_chain_dash, w_half_flip, w_fast_recovery, w_supersonic;
     float w_wall_takeoff, w_wall_takeoff_air_touch, w_empty_wall_jump, w_air_touch, w_air_dribble;
     float w_flip_reset, w_multi_reset_bonus, w_flip_after_reset, w_musty_flick, w_maktuf_reset, w_arsenal_reset;
@@ -54,6 +54,8 @@ public:
         w_kickoff_speedflip = cfg.GetWeight("kickoff_speedflip", 0.40f);
         w_shadow_positioning = cfg.GetWeight("shadow_positioning", 0.06f);
         w_safe_clear = cfg.GetWeight("safe_clear_under_pressure", 0.65f);
+        w_dribble_to_goal = cfg.GetWeight("dribble_to_goal", 0.0f);
+        w_flick_shot = cfg.GetWeight("flick_shot", 0.0f);
         w_idle_penalty = cfg.GetWeight("idle_penalty", -0.05f);
 
         w_wave_dash = cfg.GetWeight("wave_dash", 1.50f);
@@ -141,6 +143,8 @@ public:
                 + g.bump_opponent * w_bump_opponent
                 + g.kickoff_speedflip * w_kickoff_speedflip
                 + g.shadow_positioning * w_shadow_positioning
+                + g.dribble_to_goal * w_dribble_to_goal
+                + g.flick_shot * w_flick_shot
                 + g.idle_penalty * w_idle_penalty
                 + m.wave_dash * w_wave_dash
                 + m.zap_dash * w_zap_dash

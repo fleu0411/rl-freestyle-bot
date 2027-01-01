@@ -22,12 +22,18 @@ endif()
 message(STATUS "Using GigaLearnCPP from: ${GIGALEARN_DIR}")
 add_subdirectory("${GIGALEARN_DIR}/GigaLearnCPP" "${CMAKE_BINARY_DIR}/GigaLearnCPP")
 
+find_package(Torch REQUIRED)
+
 # Main C++ trainer executable
 add_executable(FreestyleTrainer
     src/Main.cpp
 )
-target_include_directories(FreestyleTrainer PRIVATE src)
-target_link_libraries(FreestyleTrainer PRIVATE GigaLearnCPP)
+target_include_directories(FreestyleTrainer PRIVATE
+    src
+    "${GIGALEARN_DIR}/GigaLearnCPP/src"
+    ${TORCH_INCLUDE_DIRS}
+)
+target_link_libraries(FreestyleTrainer PRIVATE GigaLearnCPP ${TORCH_LIBRARIES})
 
 # C++ unit test suite (rewards, detectors, combos, curriculum, obs/action)
 add_executable(test_freestyle_rewards
@@ -35,3 +41,14 @@ add_executable(test_freestyle_rewards
 )
 target_include_directories(test_freestyle_rewards PRIVATE src)
 target_link_libraries(test_freestyle_rewards PRIVATE GigaLearnCPP)
+
+# Nexto parity & RocketSim sanity validator
+add_executable(test_nexto_parity
+    tests/test_nexto_parity.cpp
+)
+target_include_directories(test_nexto_parity PRIVATE
+    src
+    "${GIGALEARN_DIR}/GigaLearnCPP/src"
+    ${TORCH_INCLUDE_DIRS}
+)
+target_link_libraries(test_nexto_parity PRIVATE GigaLearnCPP ${TORCH_LIBRARIES})

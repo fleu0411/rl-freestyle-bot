@@ -15,7 +15,11 @@
 #include <string>
 #include <vector>
 
+#include <private/GigaLearnCPP/PPO/PPOLearner.h>
 #include "CombinedReward.h"
+#include "NextoAction.h"
+#include "NextoModel.h"
+#include "NextoObs.h"
 #include "Config.h"
 #include "CurriculumStateSetter.h"
 #include "StatsTracker.h"
@@ -35,6 +39,7 @@ std::filesystem::path g_dataDir;
 std::filesystem::path g_checkpointsDir;
 std::atomic<uint64_t> g_lastReportedIter{0};
 std::atomic<bool> g_stopRequested{false};
+std::atomic<bool> g_policyUnfrozen{false};
 std::mutex g_metaMutex;
 std::vector<std::unique_ptr<ArenaEpisodeMeta>> g_arenaMetas;
 
@@ -79,8 +84,14 @@ EnvCreateResult EnvCreateFunc(int index) {
 
     EnvCreateResult result = {};
     result.arena = arena;
-    result.actionParser = new DefaultAction();
-    result.obsBuilder = new DefaultObs();
+    if (g_cfg.nexto_mode) {
+        int limPlayers = g_cfg.team_size * (g_cfg.spawn_opponents ? 2 : 1);
+        result.actionParser = new NextoAction();
+        result.obsBuilder = new NextoObsBuilder(limPlayers);
+    } else {
+        result.actionParser = new DefaultAction();
+        result.obsBuilder = new DefaultObs();
+    }
     result.stateSetter = new FreestyleCurriculumSetter(g_cfg, &g_stats, metaPtr, g_forcedStage, seed);
     result.terminalConditions = {
         new GoalScoreCondition(),
@@ -114,6 +125,19 @@ void StepCallback(Learner* learner, const std::vector<GameState>& states, Report
             g_stats.AddAtomicDouble(g_stats.speed_sum, speedSum);
             g_stats.AddAtomicDouble(g_stats.ball_z_sum, ballZSum);
             g_stats.speed_samples.fetch_add(samples, std::memory_order_relaxed);
+        }
+    }
+
+    // Nexto critic warmup: keep policy frozen until critic_warmup_steps, then unfreeze cleanly
+    if (g_cfg.nexto_mode && g_cfg.critic_warmup_steps > 0 && !g_policyUnfrozen.load(std::memory_order_relaxed)) {
+        if ((int64_t)learner->totalTimesteps >= g_cfg.critic_warmup_steps) {
+            bool expected = false;
+            if (g_policyUnfrozen.compare_exchange_strong(expected, true)) {
+                std::cout << "[NextoFineTune] Critic warmup complete at " << learner->totalTimesteps
+                          << " steps! Unfreezing policy: policyLR=" << g_cfg.policy_lr
+                          << " criticLR=" << g_cfg.critic_lr << "\n";
+                learner->ppo->SetLearningRates(g_cfg.policy_lr, g_cfg.critic_lr);
+            }
         }
     }
 
@@ -154,7 +178,11 @@ void PrintUsage(const char* prog) {
               << "  --ts-limit <N>          Stop cleanly after N timesteps (0 = unlimited)\n"
               << "  --stage <1|2|3|4>       Force a specific curriculum stage\n"
               << "  --no-resume             Start fresh without loading previous checkpoint\n"
-              << "  --old-versions          Enable training against past policy versions\n";
+              << "  --old-versions          Enable training against past policy versions\n"
+              << "  --nexto                 Enable Nexto fine-tuning mode (EARLPerceiver + Nexto obs/actions)\n"
+              << "  --nexto-weights <path>  Path to pretrained nexto-model.pt\n"
+              << "  --critic-warmup <N>     Steps to train critic with frozen policy before unfreezing\n"
+              << "  --target-kl <val>       PPO KL early-stop threshold per iteration (0 = disabled)\n";
 }
 
 } // namespace
@@ -173,6 +201,10 @@ int main(int argc, char* argv[]) {
     int64_t saveEveryOverride = -1;
     bool noResume = false;
     bool oldVersionsOverride = false;
+    bool nextoOverride = false;
+    std::string nextoWeightsOverride;
+    int64_t criticWarmupOverride = -1;
+    float targetKLOverride = -1.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -199,6 +231,10 @@ int main(int argc, char* argv[]) {
         else if (a == "--stage") g_forcedStage = std::stoi(nextVal());
         else if (a == "--no-resume") noResume = true;
         else if (a == "--old-versions") oldVersionsOverride = true;
+        else if (a == "--nexto") nextoOverride = true;
+        else if (a == "--nexto-weights") nextoWeightsOverride = nextVal();
+        else if (a == "--critic-warmup") criticWarmupOverride = std::stoll(nextVal());
+        else if (a == "--target-kl") targetKLOverride = std::stof(nextVal());
         else {
             std::cerr << "Unknown option: " << a << "\n";
             PrintUsage(argv[0]);
@@ -218,6 +254,10 @@ int main(int argc, char* argv[]) {
     if (minibatchOverride > 0) g_cfg.ppo_minibatch_size = minibatchOverride;
     if (saveEveryOverride > 0) g_cfg.save_every_ts = saveEveryOverride;
     if (oldVersionsOverride) g_cfg.train_against_old_versions = true;
+    if (nextoOverride) g_cfg.nexto_mode = true;
+    if (!nextoWeightsOverride.empty()) g_cfg.nexto_weights_path = nextoWeightsOverride;
+    if (criticWarmupOverride >= 0) g_cfg.critic_warmup_steps = criticWarmupOverride;
+    if (targetKLOverride >= 0.0f) g_cfg.target_kl = targetKLOverride;
 
     g_dataDir = std::filesystem::path(g_cfg.data_dir);
     g_checkpointsDir = std::filesystem::path(g_cfg.checkpoints_dir);
@@ -286,6 +326,7 @@ int main(int argc, char* argv[]) {
     lcfg.savePolicyVersions = g_cfg.train_against_old_versions;
     lcfg.trainAgainstOldVersions = g_cfg.train_against_old_versions;
     lcfg.trainAgainstOldChance = g_cfg.train_against_old_chance;
+    lcfg.tsPerVersion = g_cfg.ts_per_version;
 
     lcfg.ppo.tsPerItr = g_cfg.ts_per_iteration;
     lcfg.ppo.batchSize = g_cfg.ppo_batch_size;
@@ -293,6 +334,7 @@ int main(int argc, char* argv[]) {
     lcfg.ppo.epochs = g_cfg.ppo_epochs;
     lcfg.ppo.entropyScale = g_cfg.ppo_ent_coef;
     lcfg.ppo.clipRange = g_cfg.ppo_clip_range;
+    lcfg.ppo.targetKL = g_cfg.target_kl;
     lcfg.ppo.gaeGamma = g_cfg.gae_gamma;
     lcfg.ppo.gaeLambda = g_cfg.gae_lambda;
     lcfg.ppo.policyLR = g_cfg.policy_lr;
@@ -320,7 +362,71 @@ int main(int argc, char* argv[]) {
         std::cout << "[FreestyleTrainer] --no-resume set; use a fresh --checkpoints path to avoid loading existing checkpoints.\n";
     }
 
+    if (g_cfg.nexto_mode) {
+        // Nexto uses its own EARLPerceiver policy (no shared head) and an MLP critic
+        lcfg.ppo.sharedHead.layerSizes = {};
+        lcfg.ppo.useHalfPrecision = false;
+        lcfg.standardizeObs = false; // Nexto obs is already normalized to exact training scale
+
+        // Check if we are resuming from an existing checkpoint or starting from pretrained nexto-model.pt
+        bool hasExistingCkpt = (FindLatestCheckpointLabel(g_checkpointsDir) != "None yet");
+        int limPlayers = g_cfg.team_size * (g_cfg.spawn_opponents ? 2 : 1);
+        int nEntities = limPlayers + 1 + RLGC::CommonValues::BOOST_LOCATIONS_AMOUNT;
+        std::filesystem::path weightsPath = g_cfg.nexto_weights_path;
+
+        // If starting with critic warmup, freeze policy initially
+        if (g_cfg.critic_warmup_steps > 0) {
+            lcfg.ppo.policyLR = 0.0f;
+            lcfg.ppo.criticLR = g_cfg.critic_warmup_lr;
+            g_policyUnfrozen.store(false);
+        } else {
+            g_policyUnfrozen.store(true);
+        }
+
+        GGL::PPOLearner::customModelFactory = [=](
+            bool makeCritic,
+            int obsSize, int numActions,
+            GGL::PartialModelConfig /*sharedHeadConfig*/,
+            GGL::PartialModelConfig policyConfig,
+            GGL::PartialModelConfig criticConfig,
+            torch::Device device,
+            GGL::ModelSet& outModels
+        ) -> bool {
+            GGL::ModelConfig fullPolicyCfg = policyConfig;
+            fullPolicyCfg.numInputs = obsSize;
+            fullPolicyCfg.numOutputs = numActions;
+            auto* policyModel = new NextoPolicyModel("policy", fullPolicyCfg, device, nEntities);
+            if (!hasExistingCkpt) {
+                float maxDiff = policyModel->net->LoadFromTorchScript(weightsPath);
+                std::cout << "[NextoFineTune] Loaded pretrained Nexto weights from " << weightsPath.string()
+                          << " (parity maxDiff=" << maxDiff << ")\n";
+            }
+            outModels.Add(policyModel);
+
+            if (makeCritic) {
+                GGL::ModelConfig fullCriticCfg = criticConfig;
+                fullCriticCfg.numInputs = obsSize;
+                fullCriticCfg.numOutputs = 1;
+                outModels.Add(new GGL::Model("critic", fullCriticCfg, device));
+            }
+            return true;
+        };
+
+        std::cout << "[NextoFineTune] Mode ENABLED | weights=" << weightsPath.string()
+                  << " | criticWarmup=" << g_cfg.critic_warmup_steps
+                  << " | policyLR=" << g_cfg.policy_lr
+                  << " | criticLR=" << g_cfg.critic_lr
+                  << " | targetKL=" << g_cfg.target_kl << "\n";
+    }
+
     auto* learner = new Learner(EnvCreateFunc, lcfg, StepCallback);
+    if (g_cfg.nexto_mode && g_cfg.critic_warmup_steps > 0 && (int64_t)learner->totalTimesteps >= g_cfg.critic_warmup_steps) {
+        g_policyUnfrozen.store(true);
+        learner->ppo->SetLearningRates(g_cfg.policy_lr, g_cfg.critic_lr);
+        std::cout << "[NextoFineTune] Resumed past critic warmup (" << learner->totalTimesteps
+                  << " >= " << g_cfg.critic_warmup_steps << "); policy active with policyLR="
+                  << g_cfg.policy_lr << "\n";
+    }
     g_stats.cumulative_timesteps.store((int64_t)learner->totalTimesteps, std::memory_order_relaxed);
     g_lastReportedIter.store(learner->totalIterations, std::memory_order_relaxed);
     g_stats.last_write_ts = (int64_t)learner->totalTimesteps;

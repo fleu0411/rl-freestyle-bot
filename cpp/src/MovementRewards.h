@@ -161,31 +161,23 @@ public:
                 }
 
                 if (recent_flip && dash_ready && clean) {
-                    // 1. Wave Dash
+                    // 1. Wave Dash (strict: requires landing from air onto floor with wheels down,
+                    //    flip already canceled/finished by landing, and strong horizontal burst;
+                    //    plain flips never count).
                     if (just_landed
                         && floor
-                        && st.prev_z < 220.0f
-                        && up.z > 0.70f
+                        && wheels_contact >= 3
+                        && !car.isFlipping
+                        && st.prev_z > 30.0f && st.prev_z < 200.0f
+                        && up.z > 0.75f
                         && forward_aligned
-                        && delta_horiz > 260.0f
-                        && (horiz_speed - st.flip_horiz) > 200.0f) {
+                        && delta_horiz > 280.0f
+                        && (horiz_speed - st.flip_horiz) > 220.0f) {
                         r.wave_dash = std::min(1.5f, delta_horiz / 500.0f);
                         dashed_this_step = true;
                         ev.wave_dash = 1;
                     }
-                    // 2. Zap Dash
-                    else if (floor
-                             && st.nose_down_landing
-                             && st.last_flip_step > st.landing_step
-                             && (st.last_flip_step - st.landing_step) >= 1
-                             && (st.last_flip_step - st.landing_step) <= zap_window_steps
-                             && forward_aligned
-                             && delta_horiz > 280.0f) {
-                        r.zap_dash = std::min(1.5f, delta_horiz / 500.0f);
-                        st.nose_down_landing = false;
-                        dashed_this_step = true;
-                        ev.zap_dash = 1;
-                    }
+                    // 2. Zap Dash disabled: plain ground flips/speedflips must never count as dashes.
                     // 3. Wall Dash
                     else if (on_wall
                              && st.flip_kind_wall

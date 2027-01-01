@@ -1,0 +1,134 @@
+# Nexto Fine-Tuning Configuration (GigaLearnCPP C++ Trainer)
+# Starts from the public Nexto policy (Rolv-Arild/Necto, CC BY-NC-SA 4.0) downloaded
+# locally to models/nexto/nexto-model.pt (not committed to git).
+#
+# Phase 1 (0 -> 100M steps): Critic warmup with Nexto policy strictly frozen (policyLR=0).
+# Phase 2 (100M+ steps):     Conservative PPO fine-tuning (low LR, low entropy, tight clip, KL guard)
+#                            with dominant 1v1 ball-play/scoring/defense + dribble/flick + mild
+#                            contact-gated freestyle bonuses.
+
+paths:
+  collision_meshes: "collision_meshes"
+  checkpoints_cpp_dir: "checkpoints_nexto"
+  data_dir: "data_nexto"
+
+environment:
+  team_size: 1
+  spawn_opponents: true
+  action_repeat: 8
+  no_touch_timeout_seconds: 25.0
+  game_timeout_seconds: 180.0
+  rlbot_delay: true
+
+nexto:
+  enabled: true
+  weights_path: "models/nexto/nexto-model.pt"
+  critic_warmup_steps: 100000000
+  critic_warmup_lr: 0.0003
+
+ppo:
+  num_games: 1024
+  num_threads: 64
+  device: "cuda"
+  timestep_limit: 5000000000
+  ts_per_iteration: 100000
+  ppo_batch_size: 100000
+  ppo_minibatch_size: 25000
+  ppo_epochs: 2
+  ppo_ent_coef: 0.002
+  ppo_clip_range: 0.10
+  target_kl: 0.015
+  gae_gamma: 0.992
+  gae_lambda: 0.95
+  policy_lr: 0.000015
+  critic_lr: 0.00015
+  critic_layer_sizes: [512, 512, 512]
+  shared_head_layer_sizes: []
+  add_layer_norm: true
+  standardize_obs: false
+  standardize_returns: true
+  save_every_ts: 25000000
+  n_checkpoints_to_keep: 12
+  random_seed: 42
+  train_against_old_versions: true
+  train_against_old_chance: 0.25
+  ts_per_version: 25000000
+
+curriculum:
+  enabled: true
+  stage_2_start_ts: 0
+  stage_3_start_ts: 0
+  stage_4_start_ts: 0
+  stages:
+    stage_4_ssl_complete:
+      kickoff: 0.88
+      ground_dribble_recovery: 0.04
+      wall_roll_setup: 0.03
+      wall_under_ball: 0.02
+      air_dribble_setup: 0.02
+      high_aerial_reset: 0.01
+
+reward_schedule:
+  zero_sum_opponent_weight: 0.85
+  anneal_enabled: false
+  anneal_start_ts: 50000000
+  anneal_end_ts: 500000000
+  shaping_min_factor: 1.0
+
+space_awareness:
+  enabled: true
+  pressure_dist_uu: 1100.0
+  free_space_dist_uu: 2600.0
+  min_freestyle_mult: 0.25
+  max_freestyle_mult: 1.35
+  pressure_safe_mult: 1.50
+
+wall_takeoff_detection:
+  window_seconds: 1.0
+  jump_after_touch_seconds: 0.5
+  follow_seconds: 0.4
+  follow_distance_uu: 400.0
+  cooldown_seconds: 1.5
+  empty_jump_distance_uu: 800.0
+  empty_jump_grace_seconds: 0.6
+  empty_jump_min_height_uu: 350.0
+
+rewards:
+  # Core 1v1 play (dominant)
+  goal_scored: 12.0
+  velocity_ball_to_goal: 2.0
+  touch_quality: 1.5
+  safe_clear_under_pressure: 1.2
+  shadow_positioning: 0.30
+  kickoff_speedflip: 0.40
+  boost_pickup: 0.25
+  boost_discipline: 0.05
+  demo_opponent: 1.0
+  dribble_to_goal: 0.60
+  flick_shot: 1.80
+  idle_penalty: -0.02
+
+  # Dashes disabled for Nexto fine-tuning (plain flips never count)
+  wave_dash: 0.0
+  zap_dash: 0.0
+  wall_dash: 0.0
+  chain_dash: 0.0
+  half_flip: 0.0
+  fast_recovery: 0.05
+  supersonic_speed: 0.0
+
+  # Minor contact-gated freestyle bonuses
+  wall_takeoff: 0.50
+  empty_wall_jump: -0.15
+  air_touch: 0.25
+  air_dribble: 0.60
+  flip_reset: 2.00
+  multi_reset_bonus: 2.50
+  flip_after_reset: 1.00
+  musty_flick: 1.50
+  maktuf_reset: 1.50
+  arsenal_reset: 1.20
+  combo_dribble_reset: 1.50
+  combo_takeoff_dribble: 0.40
+  combo_takeoff_chain: 2.00
+  freestyle_goal_bonus: 3.00

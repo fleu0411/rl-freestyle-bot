@@ -255,6 +255,229 @@ def _build_seq_from_lt(
     return nn.Sequential(*layers), in_dim, last_dim
 
 
+
+
+# ---------------------------------------------------------------------------
+# Nexto (EARLPerceiver + ControlsPredictorDot) exact 1:1 Python inference
+# ---------------------------------------------------------------------------
+
+def build_nexto_obs(
+    agent_id: Any,
+    state: GameState,
+    prev_action: Optional[np.ndarray] = None,
+    lim_players: int = 2,
+) -> np.ndarray:
+    """
+    Exact 1:1 port of NextoObsBuilder (nexto_obs.py / cpp/src/NextoObs.h).
+    Returns flat float32 array [q (32), kv (n_entities * 24), mask (n_entities)].
+    For 1v1 (lim_players=2): n_entities=37, total length=957.
+    """
+    player = state.cars[agent_id]
+    inv = int(player.team_num) == common_values.ORANGE_TEAM
+    xy_sign = -1.0 if inv else 1.0
+
+    n_boosts = len(common_values.BOOST_LOCATIONS)
+    n_entities = lim_players + 1 + n_boosts
+    q = np.zeros(32, dtype=np.float32)
+    kv = np.zeros((n_entities, 24), dtype=np.float32)
+    mask = np.zeros(n_entities, dtype=np.float32)
+
+    inv_pos = np.float32(1.0 / 2300.0)
+    inv_vel = np.float32(1.0 / 2300.0)
+    inv_ang = np.float32(1.0 / 5.5)
+
+    car_items = list(state.cars.items())[:lim_players]
+    self_slot = 0
+    for i, (cid, car) in enumerate(car_items):
+        is_self = (cid == agent_id)
+        if is_self:
+            self_slot = i
+        same_team = (int(car.team_num) == int(player.team_num))
+        kv[i, 0] = 1.0 if is_self else 0.0
+        kv[i, 1] = 1.0 if same_team else 0.0
+        kv[i, 2] = 0.0 if same_team else 1.0
+
+        pos = np.asarray(car.physics.position, dtype=np.float32)
+        vel = np.asarray(car.physics.linear_velocity, dtype=np.float32)
+        ang = np.asarray(car.physics.angular_velocity, dtype=np.float32)
+        fwd = np.asarray(car.physics.forward, dtype=np.float32)
+        up = np.asarray(car.physics.up, dtype=np.float32)
+
+        kv[i, 5:8] = [pos[0] * xy_sign * inv_pos, pos[1] * xy_sign * inv_pos, pos[2] * inv_pos]
+        kv[i, 8:11] = [vel[0] * xy_sign * inv_vel, vel[1] * xy_sign * inv_vel, vel[2] * inv_vel]
+        kv[i, 11:14] = [fwd[0] * xy_sign, fwd[1] * xy_sign, fwd[2]]
+        kv[i, 14:17] = [up[0] * xy_sign, up[1] * xy_sign, up[2]]
+        kv[i, 17:20] = [ang[0] * xy_sign * inv_ang, ang[1] * xy_sign * inv_ang, ang[2] * inv_ang]
+        kv[i, 20] = float(car.boost_amount) / 100.0
+        kv[i, 21] = 1.0 if bool(car.is_demoed) else 0.0
+        kv[i, 22] = 1.0 if bool(car.on_ground) else 0.0
+        kv[i, 23] = 1.0 if bool(car.on_ground or car.has_flip or car.can_flip) else 0.0
+
+    for i in range(len(car_items), lim_players):
+        mask[i] = -1e9
+
+    # Ball
+    bpos = np.asarray(state.ball.position, dtype=np.float32)
+    bvel = np.asarray(state.ball.linear_velocity, dtype=np.float32)
+    bang = np.asarray(state.ball.angular_velocity, dtype=np.float32)
+    kv[lim_players, 3] = 1.0
+    kv[lim_players, 5:8] = [bpos[0] * xy_sign * inv_pos, bpos[1] * xy_sign * inv_pos, bpos[2] * inv_pos]
+    kv[lim_players, 8:11] = [bvel[0] * xy_sign * inv_vel, bvel[1] * xy_sign * inv_vel, bvel[2] * inv_vel]
+    kv[lim_players, 17:20] = [bang[0] * xy_sign * inv_ang, bang[1] * xy_sign * inv_ang, bang[2] * inv_ang]
+
+    # Boost pads
+    timers = np.asarray(state.boost_pad_timers, dtype=np.float32)
+    for k, loc in enumerate(common_values.BOOST_LOCATIONS):
+        row = lim_players + 1 + k
+        kv[row, 4] = 1.0
+        kv[row, 5:8] = [loc[0] * xy_sign * inv_pos, loc[1] * xy_sign * inv_pos, loc[2] * inv_pos]
+        kv[row, 20] = 1.0 if loc[2] > 72.0 else 0.12
+        kv[row, 21] = 1.0 if (k < len(timers) and timers[k] <= 0.0) else 0.0
+
+    # Query q from self's absolute row before convert_to_relative
+    q[:24] = kv[self_slot]
+    if prev_action is not None:
+        pa = np.asarray(prev_action, dtype=np.float32).flatten()
+        q[24 : 24 + min(8, len(pa))] = pa[:8]
+
+    # convert_to_relative(q, kv)
+    kv[:, 5:8] -= q[5:8]
+    theta = float(np.arctan2(q[11], q[12]))
+    ct = np.float32(np.cos(theta))
+    st = np.float32(np.sin(theta))
+    for base in range(5, 20, 3):
+        xs = kv[:, base].copy()
+        ys = kv[:, base + 1].copy()
+        kv[:, base] = ct * xs - st * ys
+        kv[:, base + 1] = st * xs + ct * ys
+
+    return np.concatenate([q, kv.reshape(-1), mask], axis=0).astype(np.float32)
+
+
+class _NextoEARLBlock(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_proj_weight = nn.Parameter(torch.empty(384, 128))
+        self.in_proj_bias = nn.Parameter(torch.zeros(384))
+        self.out_proj = nn.Linear(128, 128)
+        self.linear1 = nn.Linear(128, 512)
+        self.linear2 = nn.Linear(512, 128)
+        self.norm1 = nn.LayerNorm(128)
+        self.norm2 = nn.LayerNorm(128)
+        self.norm3 = nn.LayerNorm(128)
+
+    def forward(self, q_in: torch.Tensor, kv_in: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        qn = self.norm1(q_in)
+        kvn = self.norm2(kv_in)
+        B, T, E = qn.shape
+        S = kvn.shape[1]
+        H = 4
+        D = E // H
+
+        wq, wk, wv = self.in_proj_weight.chunk(3, dim=0)
+        bq, bk, bv = self.in_proj_bias.chunk(3, dim=0)
+        q = torch.nn.functional.linear(qn, wq, bq)
+        k = torch.nn.functional.linear(kvn, wk, bk)
+        v = torch.nn.functional.linear(kvn, wv, bv)
+
+        q = q.transpose(0, 1).contiguous().view(T, B * H, D).transpose(0, 1)
+        k = k.transpose(0, 1).contiguous().view(S, B * H, D).transpose(0, 1)
+        v = v.transpose(0, 1).contiguous().view(S, B * H, D).transpose(0, 1)
+
+        attn = torch.bmm(q / (D ** 0.5), k.transpose(-2, -1))
+        attn = attn + mask.view(B, 1, 1, S).expand(B, H, T, S).reshape(B * H, T, S)
+        attn_probs = torch.softmax(attn, dim=-1)
+        attn_out = torch.bmm(attn_probs, v)
+        attn_out = attn_out.transpose(0, 1).contiguous().view(T, B, E).transpose(0, 1)
+        attn_out = self.out_proj(attn_out)
+
+        x = q_in + attn_out
+        ff = self.linear2(torch.relu(self.linear1(self.norm3(x))))
+        return x + ff
+
+
+class NextoPolicyPyTorch(nn.Module):
+    """Pure PyTorch 2.x reconstruction of NextoPolicyModel from C++ POLICY.lt (no torch.jit.load needed)."""
+
+    def __init__(self, n_entities: int = 37) -> None:
+        super().__init__()
+        self.n_entities = n_entities
+        self.register_buffer("actions_table", torch.zeros(90, 8))
+        self.q_lin0 = nn.Linear(32, 128)
+        self.q_lin2 = nn.Linear(128, 128)
+        self.kv_lin0 = nn.Linear(24, 128)
+        self.kv_lin2 = nn.Linear(128, 128)
+        self.block0 = _NextoEARLBlock()
+        self.block1 = _NextoEARLBlock()
+        self.out_net0 = nn.Linear(8, 32)
+        self.out_net2 = nn.Linear(32, 32)
+        self.out_net4 = nn.Linear(32, 32)
+        self.emb_convertor = nn.Linear(128, 32)
+
+    def load_from_lt_tensors(self, tensors: List[np.ndarray]) -> None:
+        if len(tensors) != 45:
+            raise ValueError(f"Expected 45 tensors in Nexto POLICY.lt, got {len(tensors)}")
+        idx = 0
+
+        def take(shape: Tuple[int, ...]) -> torch.Tensor:
+            nonlocal idx
+            t = torch.from_numpy(tensors[idx].reshape(shape))
+            idx += 1
+            return t
+
+        self.actions_table.copy_(take((90, 8)))
+        self.q_lin0.weight.data.copy_(take((128, 32)))
+        self.q_lin0.bias.data.copy_(take((128,)))
+        self.q_lin2.weight.data.copy_(take((128, 128)))
+        self.q_lin2.bias.data.copy_(take((128,)))
+        self.kv_lin0.weight.data.copy_(take((128, 24)))
+        self.kv_lin0.bias.data.copy_(take((128,)))
+        self.kv_lin2.weight.data.copy_(take((128, 128)))
+        self.kv_lin2.bias.data.copy_(take((128,)))
+
+        for blk in (self.block0, self.block1):
+            blk.in_proj_weight.data.copy_(take((384, 128)))
+            blk.in_proj_bias.data.copy_(take((384,)))
+            blk.out_proj.weight.data.copy_(take((128, 128)))
+            blk.out_proj.bias.data.copy_(take((128,)))
+            blk.linear1.weight.data.copy_(take((512, 128)))
+            blk.linear1.bias.data.copy_(take((512,)))
+            blk.linear2.weight.data.copy_(take((128, 512)))
+            blk.linear2.bias.data.copy_(take((128,)))
+            blk.norm1.weight.data.copy_(take((128,)))
+            blk.norm1.bias.data.copy_(take((128,)))
+            blk.norm2.weight.data.copy_(take((128,)))
+            blk.norm2.bias.data.copy_(take((128,)))
+            blk.norm3.weight.data.copy_(take((128,)))
+            blk.norm3.bias.data.copy_(take((128,)))
+
+        self.out_net0.weight.data.copy_(take((32, 8)))
+        self.out_net0.bias.data.copy_(take((32,)))
+        self.out_net2.weight.data.copy_(take((32, 32)))
+        self.out_net2.bias.data.copy_(take((32,)))
+        self.out_net4.weight.data.copy_(take((32, 32)))
+        self.out_net4.bias.data.copy_(take((32,)))
+        self.emb_convertor.weight.data.copy_(take((32, 128)))
+        self.emb_convertor.bias.data.copy_(take((32,)))
+
+    def forward(self, flat_obs: torch.Tensor) -> torch.Tensor:
+        B = flat_obs.shape[0]
+        q = flat_obs[:, :32].unsqueeze(1)
+        kv = flat_obs[:, 32 : 32 + self.n_entities * 24].view(B, self.n_entities, 24)
+        mask = flat_obs[:, 32 + self.n_entities * 24 : 32 + self.n_entities * 24 + self.n_entities]
+
+        q_emb = torch.relu(self.q_lin2(torch.relu(self.q_lin0(q))))
+        kv_emb = torch.relu(self.kv_lin2(torch.relu(self.kv_lin0(kv))))
+
+        x = self.block0(q_emb, kv_emb, mask)
+        x = self.block1(x, kv_emb, mask)
+        x = torch.relu(x)
+
+        player_emb = self.emb_convertor(x).squeeze(1)
+        act_emb = torch.relu(self.out_net4(torch.relu(self.out_net2(torch.relu(self.out_net0(self.actions_table))))))
+        return torch.matmul(player_emb, act_emb.transpose(0, 1))
+
+
 class GigaLearnPolicyRunner:
     """Loads a GigaLearnCPP checkpoint folder (POLICY.lt + optional SHARED_HEAD.lt) for RLBot v5."""
 
@@ -268,20 +491,45 @@ class GigaLearnPolicyRunner:
         self.device = device
         self.deterministic = deterministic
 
+        self.obs_mode: str = "default"
+        self.action_masking: bool = True
+        self.n_entities: int = 37
+        self.lim_players: int = 2
         self.shared_head: Optional[nn.Sequential] = None
-        shared_path = self.ckpt_dir / "SHARED_HEAD.lt"
-        if shared_path.exists():
-            sh_tensors = _read_lt_tensors(shared_path)
-            self.shared_head, sh_in, _ = _build_seq_from_lt(sh_tensors, add_output_layer=False)
-            self.shared_head.to(device).eval()
-        else:
-            sh_in = None
 
         policy_path = self.ckpt_dir / "POLICY.lt"
         pol_tensors = _read_lt_tensors(policy_path)
-        self.policy, pol_in, self.n_actions = _build_seq_from_lt(pol_tensors, add_output_layer=True)
-        self.policy.to(device).eval()
-        self.obs_dim = sh_in if sh_in is not None else pol_in
+        nexto_meta_path = self.ckpt_dir / "NEXTO_META.json"
+        is_nexto = nexto_meta_path.exists() or (len(pol_tensors) == 45 and pol_tensors[0].size == 720 and pol_tensors[1].size == 4096)
+
+        if is_nexto:
+            meta: Dict[str, Any] = {}
+            if nexto_meta_path.exists():
+                try:
+                    meta = json.loads(nexto_meta_path.read_text(encoding="utf-8"))
+                except Exception:
+                    meta = {}
+            self.obs_mode = "nexto"
+            self.action_masking = bool(meta.get("action_masking", False))
+            self.n_entities = int(meta.get("n_entities", 37))
+            self.lim_players = max(1, self.n_entities - 1 - len(common_values.BOOST_LOCATIONS))
+            self.n_actions = int(meta.get("num_actions", 90))
+            self.obs_dim = int(meta.get("obs_size", 32 + self.n_entities * 24 + self.n_entities))
+            nexto_mod = NextoPolicyPyTorch(n_entities=self.n_entities)
+            nexto_mod.load_from_lt_tensors(pol_tensors)
+            self.policy = nexto_mod.to(device).eval()
+        else:
+            shared_path = self.ckpt_dir / "SHARED_HEAD.lt"
+            if shared_path.exists():
+                sh_tensors = _read_lt_tensors(shared_path)
+                self.shared_head, sh_in, _ = _build_seq_from_lt(sh_tensors, add_output_layer=False)
+                self.shared_head.to(device).eval()
+            else:
+                sh_in = None
+
+            self.policy, pol_in, self.n_actions = _build_seq_from_lt(pol_tensors, add_output_layer=True)
+            self.policy.to(device).eval()
+            self.obs_dim = sh_in if sh_in is not None else pol_in
 
         self.lookup_table, self.action_masks = get_rlgc_lookup_table()
 

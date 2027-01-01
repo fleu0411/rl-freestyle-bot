@@ -19,6 +19,8 @@ struct GeneralTerms {
     float kickoff_speedflip = 0.0f;
     float shadow_positioning = 0.0f;
     float safe_clear_under_pressure = 0.0f;
+    float dribble_to_goal = 0.0f;
+    float flick_shot = 0.0f;
     float idle_penalty = 0.0f;
 };
 
@@ -30,6 +32,7 @@ public:
     Vec prev_ball_vel{0, 0, 0};
     std::unordered_map<uint32_t, float> prev_boost;
     std::unordered_map<uint32_t, bool> prev_demoed;
+    std::unordered_map<uint32_t, int> last_dribble_step;
     std::unordered_map<uint32_t, int> last_touch_step;
 
     explicit GeneralRewards(float dt = 8.0f / 120.0f) : step_dt(dt) {}
@@ -40,6 +43,7 @@ public:
         prev_ball_vel = state.ball.vel;
         prev_boost.clear();
         prev_demoed.clear();
+        last_dribble_step.clear();
         last_touch_step.clear();
         for (const auto& car : state.players) {
             prev_boost[car.carId] = car.boost;
@@ -53,7 +57,6 @@ public:
         const std::unordered_map<uint32_t, float>& pressure_mults,
         std::unordered_map<uint32_t, GeneralTerms>& outTerms
     ) {
-        step_count++;
         outTerms.clear();
 
         const Vec& ball_pos = state.ball.pos;
@@ -153,6 +156,37 @@ public:
                 float clear_vel = ball_vel.Dot(clear_dir) / RLGC::CommonValues::BALL_MAX_SPEED;
                 if (clear_vel > 0.15f)
                     r.safe_clear_under_pressure = clear_vel * p_mult;
+            }
+
+            // 8b. Dribble toward opponent net & flick shot
+            if (!car.isDemoed) {
+                float dx_b = ball_pos.x - car.pos.x;
+                float dy_b = ball_pos.y - car.pos.y;
+                float horiz_d = std::sqrt(dx_b * dx_b + dy_b * dy_b);
+                float dz_b = ball_pos.z - car.pos.z;
+                float rel_vel = SafeNorm(ball_vel - car.vel);
+                bool dribbling_now = car.isOnGround
+                    && horiz_d < 165.0f
+                    && dz_b > 65.0f && dz_b < 235.0f
+                    && rel_vel < 500.0f;
+                if (dribbling_now) {
+                    last_dribble_step[cid] = step_count;
+                    Vec to_att = SafeUnit(att_goal - ball_pos);
+                    float b_toward = ball_vel.Dot(to_att);
+                    if (b_toward > 250.0f) {
+                        r.dribble_to_goal = std::min(1.0f, b_toward / RLGC::CommonValues::CAR_MAX_SPEED);
+                    }
+                }
+                auto dit = last_dribble_step.find(cid);
+                bool recent_dribble = (dit != last_dribble_step.end()) && ((step_count - dit->second) <= 6);
+                if (recent_dribble && car.ballTouchedStep && (car.isFlipping || car.hasFlipped)) {
+                    Vec to_att = SafeUnit(att_goal - ball_pos);
+                    float delta_goal_v = (ball_vel - prev_ball_vel).Dot(to_att);
+                    if (delta_goal_v > 350.0f) {
+                        r.flick_shot = std::min(2.0f, delta_goal_v / 1200.0f);
+                        last_dribble_step[cid] = -999; // one-shot per flick
+                    }
+                }
             }
 
             // 9. Idle penalty

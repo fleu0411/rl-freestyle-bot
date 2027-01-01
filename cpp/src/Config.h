@@ -112,6 +112,7 @@ struct KitConfig {
     int ppo_epochs = 3;
     float ppo_ent_coef = 0.018f; // GigaLearn normalized entropy scale
     float ppo_clip_range = 0.2f;
+    float target_kl = 0.0f; // 0 = disabled
     float gae_gamma = 0.992f;
     float gae_lambda = 0.95f;
     float policy_lr = 0.0002f;
@@ -127,6 +128,13 @@ struct KitConfig {
     int64_t random_seed = 42;
     bool train_against_old_versions = false;
     float train_against_old_chance = 0.15f;
+    int64_t ts_per_version = 25000000;
+
+    // Nexto fine-tuning mode
+    bool nexto_mode = false;
+    std::string nexto_weights_path = "models/nexto/nexto-model.pt";
+    int64_t critic_warmup_steps = 100000000;
+    float critic_warmup_lr = 3e-4f;
 
     CurriculumConfig curriculum;
     RewardScheduleConfig reward_schedule;
@@ -300,6 +308,13 @@ struct KitConfig {
                     else if (key == "random_seed") random_seed = std::stoll(val);
                     else if (key == "train_against_old_versions") train_against_old_versions = ParseBool(val);
                     else if (key == "train_against_old_chance") train_against_old_chance = std::stof(val);
+                    else if (key == "ts_per_version") ts_per_version = std::stoll(val);
+                    else if (key == "target_kl") target_kl = std::stof(val);
+                } else if (sec0 == "nexto") {
+                    if (key == "enabled") nexto_mode = ParseBool(val);
+                    else if (key == "weights_path") nexto_weights_path = val;
+                    else if (key == "critic_warmup_steps") critic_warmup_steps = std::stoll(val);
+                    else if (key == "critic_warmup_lr") critic_warmup_lr = std::stof(val);
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {
                         if (key == "enabled") curriculum.enabled = ParseBool(val);
