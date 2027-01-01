@@ -16,6 +16,9 @@
 #include <vector>
 
 #include "CombinedReward.h"
+#include "ZeroSumSoccerRewards.h"
+#include <cmath>
+namespace GGL { class PPOLearner { public: void SetLearningRates(float policyLR, float criticLR); }; }
 #include "Config.h"
 #include "CurriculumStateSetter.h"
 #include "StatsTracker.h"
@@ -87,9 +90,11 @@ EnvCreateResult EnvCreateFunc(int index) {
         new NoTouchCondition(g_cfg.no_touch_timeout_seconds),
         new GameTimeoutCondition(g_cfg.game_timeout_seconds),
     };
-    result.rewards = {
-        { new FreestyleRewardSystem(g_cfg, &g_stats, metaPtr), 1.0f }
-    };
+    if (g_cfg.reward_mode == "coconut_style") {
+        result.rewards = { { new ZeroSumSoccerRewardSystem(g_cfg, &g_stats, metaPtr), 1.0f } };
+    } else {
+        result.rewards = { { new FreestyleRewardSystem(g_cfg, &g_stats, metaPtr), 1.0f } };
+    }
     return result;
 }
 
@@ -118,6 +123,20 @@ void StepCallback(Learner* learner, const std::vector<GameState>& states, Report
     }
 
     uint64_t iter = learner->totalIterations;
+    // Cosine LR decay across each stage period
+    if (g_cfg.cosine_lr_enabled && learner->ppo) {
+        int64_t period = std::max<int64_t>(1, g_cfg.cosine_lr_period_ts);
+        double pos = (double)(learner->totalTimesteps % (uint64_t)period) / (double)period;
+        double cos_f = 0.5 * (1.0 + std::cos(3.14159265358979323846 * pos));
+        float lr_pol = (float)(g_cfg.cosine_lr_min + (g_cfg.policy_lr - g_cfg.cosine_lr_min) * cos_f);
+        float lr_crt = (float)(g_cfg.cosine_lr_min + (g_cfg.critic_lr - g_cfg.cosine_lr_min) * cos_f);
+        static uint64_t lastLrIter = 0;
+        if (iter != lastLrIter) {
+            lastLrIter = iter;
+            learner->ppo->SetLearningRates(lr_pol, lr_crt);
+            g_stats.current_lr.store((double)lr_pol, std::memory_order_relaxed);
+        }
+    }
     uint64_t prev = g_lastReportedIter.load(std::memory_order_relaxed);
     if (iter > prev && g_lastReportedIter.compare_exchange_strong(prev, iter)) {
         int64_t limit = (g_tsLimitOverride > 0) ? g_tsLimitOverride : g_cfg.timestep_limit;
@@ -284,6 +303,8 @@ int main(int argc, char* argv[]) {
     lcfg.addRewardsToMetrics = false;
 
     lcfg.savePolicyVersions = g_cfg.train_against_old_versions;
+    lcfg.tsPerVersion = g_cfg.league_ts_per_version;
+    lcfg.maxOldVersions = g_cfg.league_max_old_versions;
     lcfg.trainAgainstOldVersions = g_cfg.train_against_old_versions;
     lcfg.trainAgainstOldChance = g_cfg.train_against_old_chance;
 

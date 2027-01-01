@@ -11,3 +11,5 @@ wandb/
 checkpoints_cpp/
 cpp/build/
 cpp/third_party/
+models/
+nexto_evals.log

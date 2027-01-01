@@ -125,8 +125,14 @@ struct KitConfig {
     int64_t save_every_ts = 2000000;
     int n_checkpoints_to_keep = 15;
     int64_t random_seed = 42;
-    bool train_against_old_versions = false;
-    float train_against_old_chance = 0.15f;
+    std::string reward_mode = "coconut_style";
+    bool train_against_old_versions = true;
+    float train_against_old_chance = 0.20f;
+    int64_t league_ts_per_version = 100000000LL;
+    int league_max_old_versions = 32;
+    bool cosine_lr_enabled = true;
+    float cosine_lr_min = 0.00005f;
+    int64_t cosine_lr_period_ts = 1000000000LL;
 
     CurriculumConfig curriculum;
     RewardScheduleConfig reward_schedule;
@@ -300,6 +306,12 @@ struct KitConfig {
                     else if (key == "random_seed") random_seed = std::stoll(val);
                     else if (key == "train_against_old_versions") train_against_old_versions = ParseBool(val);
                     else if (key == "train_against_old_chance") train_against_old_chance = std::stof(val);
+                    else if (key == "reward_mode") reward_mode = val;
+                    else if (key == "league_ts_per_version") league_ts_per_version = std::stoll(val);
+                    else if (key == "league_max_old_versions") league_max_old_versions = std::stoi(val);
+                    else if (key == "cosine_lr_enabled") cosine_lr_enabled = ParseBool(val);
+                    else if (key == "cosine_lr_min") cosine_lr_min = std::stof(val);
+                    else if (key == "cosine_lr_period_ts") cosine_lr_period_ts = std::stoll(val);
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {
                         if (key == "enabled") curriculum.enabled = ParseBool(val);

@@ -35,3 +35,18 @@ add_executable(test_freestyle_rewards
 )
 target_include_directories(test_freestyle_rewards PRIVATE src)
 target_link_libraries(test_freestyle_rewards PRIVATE GigaLearnCPP)
+
+# Coconut-style zero-sum reward tests
+add_executable(test_coconut_rewards
+    tests/test_coconut_rewards.cpp
+)
+target_include_directories(test_coconut_rewards PRIVATE src)
+target_link_libraries(test_coconut_rewards PRIVATE GigaLearnCPP)
+
+# League & Nexto 1v1 sim evaluator
+find_package(Torch REQUIRED)
+add_executable(eval_league
+    eval_league.cpp
+)
+target_include_directories(eval_league PRIVATE src "${GIGALEARN_DIR}/GigaLearnCPP/src" ${TORCH_INCLUDE_DIRS})
+target_link_libraries(eval_league PRIVATE GigaLearnCPP "${TORCH_LIBRARIES}")
