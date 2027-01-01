@@ -20,6 +20,7 @@
 #include "NextoAction.h"
 #include "NextoModel.h"
 #include "NextoObs.h"
+#include "NextoReward.h"
 #include "Config.h"
 #include "CurriculumStateSetter.h"
 #include "StatsTracker.h"
@@ -98,9 +99,15 @@ EnvCreateResult EnvCreateFunc(int index) {
         new NoTouchCondition(g_cfg.no_touch_timeout_seconds),
         new GameTimeoutCondition(g_cfg.game_timeout_seconds),
     };
-    result.rewards = {
-        { new FreestyleRewardSystem(g_cfg, &g_stats, metaPtr), 1.0f }
-    };
+    if (g_cfg.nexto_mode) {
+        result.rewards = {
+            { new NextoFineTuneReward(g_cfg, &g_stats, metaPtr), 1.0f }
+        };
+    } else {
+        result.rewards = {
+            { new FreestyleRewardSystem(g_cfg, &g_stats, metaPtr), 1.0f }
+        };
+    }
     return result;
 }
 
