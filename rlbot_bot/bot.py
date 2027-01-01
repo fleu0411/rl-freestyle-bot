@@ -292,13 +292,13 @@ class FreestyleRLBot(Bot):
                     ts = int(cand.name)
                 except ValueError:
                     ts = 0
-                return CheckpointInfo(path=cand, timesteps=ts, backend="gigalearncpp")
+                return CheckpointInfo(path=cand, timesteps=ts, policy_path=cand / "POLICY.lt", bookkeeping={}, backend="gigalearncpp")
             if cand.is_dir() and (cand / "PPO_POLICY.pt").exists():
                 try:
                     ts = int(cand.name)
                 except ValueError:
                     ts = 0
-                return CheckpointInfo(path=cand, timesteps=ts, backend="rlgym_ppo")
+                return CheckpointInfo(path=cand, timesteps=ts, policy_path=cand / "PPO_POLICY.pt", bookkeeping={}, backend="rlgym_ppo")
         print(f"[FreestyleRL] Pinned checkpoint '{target}' not found; falling back to newest.")
         return None
 

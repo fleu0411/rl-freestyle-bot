@@ -64,3 +64,14 @@ def test_orange_obs_mirrors_blue_symmetrically():
     mask_ground = get_rlgc_action_mask(gs_o.cars[0], masks)
     assert mask_ground.shape == (90,)
     assert mask_ground.any()
+
+
+def test_checkpoint_info_fields_for_pinned(tmp_path: Path):
+    from src.checkpoint_utils import CheckpointInfo
+    d = tmp_path / "400092160"
+    d.mkdir()
+    (d / "POLICY.lt").write_bytes(b"")
+    info = CheckpointInfo(path=d, timesteps=400092160, policy_path=d / "POLICY.lt", bookkeeping={}, backend="gigalearncpp")
+    assert info.path == d
+    assert info.timesteps == 400092160
+    assert info.backend == "gigalearncpp"
