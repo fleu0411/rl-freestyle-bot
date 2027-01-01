@@ -25,7 +25,9 @@ public:
     bool episode_counted = false;
 
     // Cached weights for fast hot-loop access
-    float w_goal_scored, w_vel_ball_to_goal, w_touch_quality, w_boost_pickup, w_boost_discipline;
+    float w_goal_scored, w_vel_ball_to_goal, w_vel_player_to_ball, w_touch_quality;
+    float w_ground_dribble, w_flick, w_save_or_clear;
+    float w_boost_pickup, w_boost_discipline;
     float w_demo_opponent, w_bump_opponent, w_kickoff_speedflip, w_shadow_positioning;
     float w_safe_clear, w_idle_penalty;
     float w_wave_dash, w_zap_dash, w_wall_dash, w_chain_dash, w_half_flip, w_fast_recovery, w_supersonic;
@@ -44,41 +46,45 @@ public:
         movement((float)config.action_repeat / 120.0f),
         freestyle((float)config.action_repeat / 120.0f, config.wall_takeoff_detection)
     {
-        w_goal_scored = cfg.GetWeight("goal_scored", 12.0f);
-        w_vel_ball_to_goal = cfg.GetWeight("velocity_ball_to_goal", 0.35f);
-        w_touch_quality = cfg.GetWeight("touch_quality", 0.45f);
-        w_boost_pickup = cfg.GetWeight("boost_pickup", 0.25f);
-        w_boost_discipline = cfg.GetWeight("boost_discipline", 0.04f);
+        w_goal_scored = cfg.GetWeight("goal_scored", 15.0f);
+        w_vel_ball_to_goal = cfg.GetWeight("velocity_ball_to_goal", 0.80f);
+        w_vel_player_to_ball = cfg.GetWeight("velocity_player_to_ball", 0.25f);
+        w_touch_quality = cfg.GetWeight("touch_quality", 1.20f);
+        w_ground_dribble = cfg.GetWeight("ground_dribble", 0.40f);
+        w_flick = cfg.GetWeight("flick", 2.50f);
+        w_save_or_clear = cfg.GetWeight("save_or_clear", 1.50f);
+        w_boost_pickup = cfg.GetWeight("boost_pickup", 0.15f);
+        w_boost_discipline = cfg.GetWeight("boost_discipline", 0.02f);
         w_demo_opponent = cfg.GetWeight("demo_opponent", 2.5f);
-        w_bump_opponent = cfg.GetWeight("bump_opponent", 0.30f);
-        w_kickoff_speedflip = cfg.GetWeight("kickoff_speedflip", 0.40f);
-        w_shadow_positioning = cfg.GetWeight("shadow_positioning", 0.06f);
-        w_safe_clear = cfg.GetWeight("safe_clear_under_pressure", 0.65f);
+        w_bump_opponent = cfg.GetWeight("bump_opponent", 0.25f);
+        w_kickoff_speedflip = cfg.GetWeight("kickoff_speedflip", 0.25f);
+        w_shadow_positioning = cfg.GetWeight("shadow_positioning", 0.15f);
+        w_safe_clear = cfg.GetWeight("safe_clear_under_pressure", 0.80f);
         w_idle_penalty = cfg.GetWeight("idle_penalty", -0.05f);
 
-        w_wave_dash = cfg.GetWeight("wave_dash", 1.50f);
-        w_zap_dash = cfg.GetWeight("zap_dash", 1.50f);
-        w_wall_dash = cfg.GetWeight("wall_dash", 1.40f);
-        w_chain_dash = cfg.GetWeight("chain_dash", 1.80f);
-        w_half_flip = cfg.GetWeight("half_flip", 0.90f);
-        w_fast_recovery = cfg.GetWeight("fast_recovery", 0.35f);
-        w_supersonic = cfg.GetWeight("supersonic_speed", 0.04f);
+        w_wave_dash = cfg.GetWeight("wave_dash", 0.25f);
+        w_zap_dash = cfg.GetWeight("zap_dash", 0.00f);
+        w_wall_dash = cfg.GetWeight("wall_dash", 0.50f);
+        w_chain_dash = cfg.GetWeight("chain_dash", 0.25f);
+        w_half_flip = cfg.GetWeight("half_flip", 0.40f);
+        w_fast_recovery = cfg.GetWeight("fast_recovery", 0.05f);
+        w_supersonic = cfg.GetWeight("supersonic_speed", 0.00f);
 
-        w_wall_takeoff = cfg.GetWeight("wall_takeoff", 1.60f);
-        w_wall_takeoff_air_touch = cfg.GetWeight("wall_takeoff_air_touch", 1.20f);
+        w_wall_takeoff = cfg.GetWeight("wall_takeoff", 0.50f);
+        w_wall_takeoff_air_touch = cfg.GetWeight("wall_takeoff_air_touch", 0.80f);
         w_empty_wall_jump = cfg.GetWeight("empty_wall_jump", -0.25f);
-        w_air_touch = cfg.GetWeight("air_touch", 0.70f);
-        w_air_dribble = cfg.GetWeight("air_dribble", 0.30f);
-        w_flip_reset = cfg.GetWeight("flip_reset", 6.00f);
-        w_multi_reset_bonus = cfg.GetWeight("multi_reset_bonus", 5.00f);
-        w_flip_after_reset = cfg.GetWeight("flip_after_reset", 2.20f);
-        w_musty_flick = cfg.GetWeight("musty_flick", 3.50f);
-        w_maktuf_reset = cfg.GetWeight("maktuf_reset", 4.00f);
-        w_arsenal_reset = cfg.GetWeight("arsenal_reset", 3.20f);
-        w_combo_dribble_reset = cfg.GetWeight("combo_dribble_reset", 3.00f);
-        w_combo_takeoff_dribble = cfg.GetWeight("combo_takeoff_dribble", 0.80f);
-        w_combo_takeoff_chain = cfg.GetWeight("combo_takeoff_chain", 4.00f);
-        w_freestyle_goal_bonus = cfg.GetWeight("freestyle_goal_bonus", 8.00f);
+        w_air_touch = cfg.GetWeight("air_touch", 0.40f);
+        w_air_dribble = cfg.GetWeight("air_dribble", 0.25f);
+        w_flip_reset = cfg.GetWeight("flip_reset", 3.50f);
+        w_multi_reset_bonus = cfg.GetWeight("multi_reset_bonus", 3.00f);
+        w_flip_after_reset = cfg.GetWeight("flip_after_reset", 1.50f);
+        w_musty_flick = cfg.GetWeight("musty_flick", 2.50f);
+        w_maktuf_reset = cfg.GetWeight("maktuf_reset", 2.50f);
+        w_arsenal_reset = cfg.GetWeight("arsenal_reset", 2.00f);
+        w_combo_dribble_reset = cfg.GetWeight("combo_dribble_reset", 2.00f);
+        w_combo_takeoff_dribble = cfg.GetWeight("combo_takeoff_dribble", 0.50f);
+        w_combo_takeoff_chain = cfg.GetWeight("combo_takeoff_chain", 2.50f);
+        w_freestyle_goal_bonus = cfg.GetWeight("freestyle_goal_bonus", 5.00f);
     }
 
     float GetAnnealFactor(int64_t ts) const {
@@ -103,12 +109,13 @@ public:
         auto mults = ComputeSpaceMultipliers(state, cfg.space_awareness);
 
         std::unordered_map<uint32_t, GeneralTerms> gen_terms;
+        std::unordered_map<uint32_t, GeneralEvents> gen_events;
         std::unordered_map<uint32_t, MovementTerms> mov_terms;
         std::unordered_map<uint32_t, MovementEvents> mov_events;
         std::unordered_map<uint32_t, FreestyleTerms> fs_terms;
         std::unordered_map<uint32_t, FreestyleEvents> fs_events;
 
-        general.Compute(state, mults.pressure, gen_terms);
+        general.Compute(state, mults.pressure, gen_terms, &gen_events);
         movement.Compute(state, mov_terms, mov_events);
         freestyle.Compute(state, mults.freestyle, fs_terms, fs_events);
 
@@ -126,17 +133,21 @@ public:
             const auto& m = mov_terms[cid];
             const auto& f = fs_terms[cid];
 
-            // Competitive (ZERO_SUM_KEYS): goal_scored, velocity_ball_to_goal, touch_quality, demo_opponent, safe_clear_under_pressure
+            // Competitive (ZERO_SUM_KEYS): goals, ball-to-goal, touch, flick, save/clear, demo
             float c_goal = g.goal_scored * w_goal_scored;
             float c_vbg = g.velocity_ball_to_goal * (w_vel_ball_to_goal * anneal);
             float c_touch = g.touch_quality * (w_touch_quality * anneal);
+            float c_flick = g.flick * w_flick;
+            float c_save = g.save_or_clear * w_save_or_clear;
             float c_demo = g.demo_opponent * w_demo_opponent;
             float c_clear = g.safe_clear_under_pressure * w_safe_clear;
 
-            float comp = c_goal + c_vbg + c_touch + c_demo + c_clear;
+            float comp = c_goal + c_vbg + c_touch + c_flick + c_save + c_demo + c_clear;
 
             float non_comp =
-                g.boost_pickup * (w_boost_pickup * anneal)
+                g.velocity_player_to_ball * (w_vel_player_to_ball * anneal)
+                + g.ground_dribble * w_ground_dribble
+                + g.boost_pickup * (w_boost_pickup * anneal)
                 + g.boost_discipline * w_boost_discipline
                 + g.bump_opponent * w_bump_opponent
                 + g.kickoff_speedflip * w_kickoff_speedflip
@@ -169,8 +180,14 @@ public:
             comp_total[i] = comp;
 
             if (stats) {
+                const auto& ge = gen_events[cid];
                 const auto& me = mov_events[cid];
                 const auto& fe = fs_events[cid];
+                if (ge.ball_touch) stats->ball_touches.fetch_add(ge.ball_touch, std::memory_order_relaxed);
+                if (ge.ground_dribble) stats->ground_dribbles.fetch_add(ge.ground_dribble, std::memory_order_relaxed);
+                if (ge.flick) stats->flicks.fetch_add(ge.flick, std::memory_order_relaxed);
+                if (ge.save_or_clear) stats->saves_clears.fetch_add(ge.save_or_clear, std::memory_order_relaxed);
+
                 if (me.wave_dash) stats->wave_dash.fetch_add(me.wave_dash, std::memory_order_relaxed);
                 if (me.zap_dash) stats->zap_dash.fetch_add(me.zap_dash, std::memory_order_relaxed);
                 if (me.wall_dash) stats->wall_dash.fetch_add(me.wall_dash, std::memory_order_relaxed);
@@ -216,7 +233,6 @@ public:
             }
             float opp_term = opp_cnt > 0 ? (opp_sum / (float)opp_cnt) : 0.0f;
             final_rewards[i] = raw_total[i] - zs_weight * opp_term;
-
         }
         return final_rewards;
     }

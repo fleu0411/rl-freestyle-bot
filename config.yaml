@@ -31,7 +31,7 @@ ppo:
   ppo_batch_size: 50000
   ppo_minibatch_size: 25000
   ppo_epochs: 3
-  ppo_ent_coef: 0.01
+  ppo_ent_coef: 0.012
   ppo_clip_range: 0.2
   # High gamma (~0.992) gives ~8s lookahead at tick_skip=8 for wall->reset->goal plays.
   gae_gamma: 0.992
@@ -89,11 +89,11 @@ curriculum:
       high_aerial_reset: 0.15
     stage_4_ssl_complete:
       kickoff: 0.65
-      ground_dribble_recovery: 0.05
-      wall_roll_setup: 0.10
-      wall_under_ball: 0.05
-      air_dribble_setup: 0.08
-      high_aerial_reset: 0.07
+      ground_dribble_recovery: 0.12
+      wall_roll_setup: 0.07
+      wall_under_ball: 0.04
+      air_dribble_setup: 0.06
+      high_aerial_reset: 0.06
 
 # ============================================================================
 # Reward Annealing & Blending
@@ -107,7 +107,7 @@ reward_schedule:
   anneal_enabled: true
   anneal_start_ts: 50000000
   anneal_end_ts: 500000000
-  shaping_min_factor: 0.35
+  shaping_min_factor: 0.70
 
 # ============================================================================
 # Space Awareness (Freestyle when you have space, play safe under pressure)
@@ -129,44 +129,48 @@ space_awareness:
 # Reward & Penalty Weights (all easily editable here)
 # ============================================================================
 rewards:
-  # --- General SSL Foundation ---
-  goal_scored: 12.0               # Scoring a goal (+12) / conceding (-12)
-  velocity_ball_to_goal: 0.35     # Moving the ball toward opponent's net (annealed)
-  touch_quality: 0.45             # Strong, purposeful touches (scales with height & impulse, anti-spam cooldown)
-  boost_pickup: 0.25              # Collecting small/big boost pads efficiently
-  boost_discipline: 0.04          # Small bonus for keeping usable boost reserve (discourages wasting boost)
-  demo_opponent: 2.5              # Demolishing an opponent (+2.5) / getting demoed (-2.5)
-  bump_opponent: 0.30             # Meaningful physical bump on opponent
-  kickoff_speedflip: 0.40         # Fast, supersonic first-touch/boost-efficient kickoff approach
-  shadow_positioning: 0.06        # Staying goal-side / shadow defending when opponent has possession
-  safe_clear_under_pressure: 0.65 # Clearing/shooting quickly when opponent is close (boosted by pressure)
+  # --- Core 1v1 Gameplay (Dominant in Stage 4) ---
+  goal_scored: 15.0               # Scoring a goal (+15) / conceding (-15)
+  velocity_ball_to_goal: 0.80     # Moving the ball toward opponent's net
+  velocity_player_to_ball: 0.25   # Moving toward the ball when attacking/challenging
+  touch_quality: 1.20             # Strong, purposeful touches (impulse + toward-goal + height)
+  ground_dribble: 0.40            # Carrying ball on roof moving toward opponent's net
+  flick: 2.50                     # Dodge flick off a ground dribble launching ball toward net
+  save_or_clear: 1.50             # Redirecting a threatening ball away from own net in defensive third
+  safe_clear_under_pressure: 0.80 # Clearing/shooting quickly when opponent is close
+  shadow_positioning: 0.15        # Staying goal-side / shadow defending when opponent has ball or ball heads to own net
+  kickoff_speedflip: 0.25         # Fast kickoff approach (kickoff only)
+  boost_pickup: 0.15              # Collecting small/big boost pads efficiently
+  boost_discipline: 0.02          # Small bonus for keeping usable boost reserve
+  demo_opponent: 2.50             # Demolishing an opponent (+2.5) / getting demoed (-2.5)
+  bump_opponent: 0.25             # Meaningful physical bump on opponent
   idle_penalty: -0.05             # Penalty per step for standing still / camping
 
-  # --- Movement Mechanics & Fast Recoveries ---
-  wave_dash: 0.30                 # Flipping into the ground and gaining instant horizontal speed
-  zap_dash: 0.30                  # Front-wheel bounce into fast ground dash off landing
-  wall_dash: 1.40                 # Rapid dash while driving on the side/back wall for speed
-  chain_dash: 1.80                # Performing 2+ dashes in quick succession (wall or ground chain)
-  half_flip: 0.90                 # Fast backward-to-forward flip-cancel recovery turn
-  fast_recovery: 0.35             # Landing wheels-down aligned with velocity after airborne play
-  supersonic_speed: 0.04          # Maintaining high speed while moving toward ball/play (annealed)
+  # --- Movement Mechanics (Real wave/wall dashes only; ordinary flips get 0) ---
+  wave_dash: 0.25                 # Genuine airborne-to-landing wave dash (capped per episode)
+  zap_dash: 0.00                  # Disabled (ordinary ground flips must not be rewarded as dashes)
+  wall_dash: 0.50                 # Genuine vertical wall dash (capped per episode)
+  chain_dash: 0.25                # Chaining genuine wave/wall dashes (capped per episode)
+  half_flip: 0.40                 # Fast backward-to-forward flip-cancel recovery turn
+  fast_recovery: 0.05             # Clean landing after genuine aerials (>= 0.5s airborne)
+  supersonic_speed: 0.00          # Disabled (velocity_player_to_ball rewards speed toward the ball)
 
-  # --- Freestyle Mechanics (amplified by Space Awareness when opponent is far) ---
-  wall_takeoff: 0.60              # Base reward: touch ball on wall, jump off after it, stay close in air
-  wall_takeoff_air_touch: 1.20    # Extra bonus for touching the ball again in the air after that takeoff
+  # --- Freestyle Mechanics (Smaller bonuses; all require ball contact) ---
+  wall_takeoff: 0.50              # Base reward: touch ball on wall, jump off after it, stay close in air
+  wall_takeoff_air_touch: 0.80    # Extra bonus for touching the ball again in the air after that takeoff
   empty_wall_jump: -0.25          # Jumping off a high wall far from the ball with no following touch
-  air_touch: 0.70                 # Controlled touches while both car & ball are well off the ground
-  air_dribble: 0.30               # Sustained airborne control: staying close under/behind ball moving toward net
-  flip_reset: 6.00                # Regaining flip mid-air via 4-wheel ball contact (huge milestone!)
-  multi_reset_bonus: 5.00         # Extra escalating bonus per additional reset in the same airborne play (2x, 3x, 4x+)
-  flip_after_reset: 2.20          # Actually using the reset flip to hit/scoop the ball (prevents useless resets)
-  musty_flick: 3.50               # Backflip scoop touch from below/behind ball generating strong forward/upward pop
-  maktuf_reset: 4.00              # Upside-down/side-roll scoop reset with strong upward/forward ball lift
-  arsenal_reset: 3.20             # Nose-down underside pop reset under the ball while airborne
-  combo_dribble_reset: 3.00       # Flip reset during or within 1 second of a sustained air dribble
-  combo_takeoff_dribble: 0.80     # Strict wall takeoff followed by a sustained air dribble (annealed)
-  combo_takeoff_chain: 4.00       # Wall takeoff -> air dribble -> flip reset in one airborne possession
-  freestyle_goal_bonus: 8.00      # Massive bonus for scoring within 4s of an air dribble, reset, or musty!
+  air_touch: 0.40                 # Controlled touches while both car & ball are well off the ground
+  air_dribble: 0.25               # Sustained airborne control: staying close under/behind ball moving toward net
+  flip_reset: 3.50                # Regaining flip mid-air via 4-wheel ball contact
+  multi_reset_bonus: 3.00         # Extra bonus per additional reset in the same airborne play
+  flip_after_reset: 1.50          # Actually using the reset flip to hit/scoop the ball
+  musty_flick: 2.50               # Backflip scoop touch from below/behind ball
+  maktuf_reset: 2.50              # Upside-down/side-roll scoop reset with strong upward/forward ball lift
+  arsenal_reset: 2.00             # Nose-down underside pop reset under the ball while airborne
+  combo_dribble_reset: 2.00       # Flip reset during or within 1 second of a sustained air dribble
+  combo_takeoff_dribble: 0.50     # Strict wall takeoff followed by a sustained air dribble
+  combo_takeoff_chain: 2.50       # Wall takeoff -> air dribble -> flip reset in one airborne possession
+  freestyle_goal_bonus: 5.00      # Bonus for scoring within 4s of an air dribble, reset, or musty
 
 # ============================================================================
 # Periodic Self-Play / Checkpoint League Evaluation

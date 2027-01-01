@@ -66,6 +66,10 @@ struct StatsTracker {
     std::atomic<int64_t> combo_takeoff_chain{0};
     std::atomic<int64_t> freestyle_goal{0};
     std::atomic<int64_t> goals{0};
+    std::atomic<int64_t> ball_touches{0};
+    std::atomic<int64_t> ground_dribbles{0};
+    std::atomic<int64_t> flicks{0};
+    std::atomic<int64_t> saves_clears{0};
 
     // Game counters
     std::atomic<int64_t> games{0};
@@ -151,6 +155,10 @@ struct StatsTracker {
                 combo_takeoff_dribble.store(e.value("combo_takeoff_dribble", 0LL));
                 combo_takeoff_chain.store(e.value("combo_takeoff_chain", 0LL));
                 freestyle_goal.store(e.value("freestyle_goal", 0LL));
+                ball_touches.store(e.value("ball_touches", 0LL));
+                ground_dribbles.store(e.value("ground_dribbles", 0LL));
+                flicks.store(e.value("flicks", 0LL));
+                saves_clears.store(e.value("saves_clears", 0LL));
             }
             if (j.contains("games")) {
                 auto& g = j["games"];
@@ -167,7 +175,7 @@ struct StatsTracker {
             prev_flip_resets = flip_resets.load();
             prev_air_touches = air_touches.load();
             prev_wall_takeoffs = wall_takeoffs.load();
-            prev_dashes = wave_dash.load() + zap_dash.load() + wall_dash.load() + chain_dash.load();
+            prev_dashes = wave_dash.load() + wall_dash.load() + chain_dash.load();
             prev_goals = goals.load();
         } catch (...) {}
     }
@@ -209,7 +217,7 @@ struct StatsTracker {
         int64_t tot_zap = zap_dash.load(std::memory_order_relaxed);
         int64_t tot_wdash = wall_dash.load(std::memory_order_relaxed);
         int64_t tot_chain = chain_dash.load(std::memory_order_relaxed);
-        int64_t tot_dashes = tot_wave + tot_zap + tot_wdash + tot_chain;
+        int64_t tot_dashes = tot_wave + tot_wdash + tot_chain;
         int64_t tot_goals = goals.load(std::memory_order_relaxed);
         int64_t tot_games = games.load(std::memory_order_relaxed);
 
@@ -273,6 +281,10 @@ struct StatsTracker {
                 {"combo_takeoff_dribble", combo_takeoff_dribble.load(std::memory_order_relaxed)},
                 {"combo_takeoff_chain", combo_takeoff_chain.load(std::memory_order_relaxed)},
                 {"freestyle_goal", freestyle_goal.load(std::memory_order_relaxed)},
+                {"ball_touches", ball_touches.load(std::memory_order_relaxed)},
+                {"ground_dribbles", ground_dribbles.load(std::memory_order_relaxed)},
+                {"flicks", flicks.load(std::memory_order_relaxed)},
+                {"saves_clears", saves_clears.load(std::memory_order_relaxed)},
             }},
             {"persistent_counters", true},
             {"games", games_obj},
@@ -312,6 +324,9 @@ struct StatsTracker {
                   << " | WallTakeoffs: " << tot_wall
                   << " | Resets: " << tot_resets
                   << " | Mustys: " << musty.load(std::memory_order_relaxed)
+                  << " | Touches: " << ball_touches.load(std::memory_order_relaxed)
+                  << " | Dribbles: " << ground_dribbles.load(std::memory_order_relaxed)
+                  << " | Flicks: " << flicks.load(std::memory_order_relaxed)
                   << " | Dashes: " << tot_dashes
                   << std::endl;
     }

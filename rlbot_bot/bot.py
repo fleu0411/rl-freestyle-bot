@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.checkpoint_utils import PolicyRunner, find_latest_checkpoint
+from src.checkpoint_utils import CheckpointInfo, PolicyRunner, find_latest_checkpoint
 from src.gigalearn_inference import (
     GigaLearnPolicyRunner,
     build_rlgc_default_obs,
@@ -269,12 +269,45 @@ class FreestyleRLBot(Bot):
         self.current_controls = ControllerState()
         self._maybe_load_latest_checkpoint(force=True)
 
+    def _resolve_pinned_checkpoint(self) -> Optional[CheckpointInfo]:
+        pin_file = PROJECT_ROOT / "play_checkpoint.txt"
+        if not pin_file.exists():
+            return None
+        try:
+            raw = pin_file.read_text(encoding="utf-8").strip().splitlines()
+            target = next((line.strip() for line in raw if line.strip() and not line.strip().startswith("#")), "")
+        except Exception:
+            return None
+        if not target:
+            return None
+        candidates = [
+            self.checkpoints_cpp_dir / target,
+            self.checkpoints_dir / target,
+            PROJECT_ROOT / target,
+            Path(target),
+        ]
+        for cand in candidates:
+            if cand.is_dir() and (cand / "POLICY.lt").exists():
+                try:
+                    ts = int(cand.name)
+                except ValueError:
+                    ts = 0
+                return CheckpointInfo(path=cand, timesteps=ts, backend="gigalearncpp")
+            if cand.is_dir() and (cand / "PPO_POLICY.pt").exists():
+                try:
+                    ts = int(cand.name)
+                except ValueError:
+                    ts = 0
+                return CheckpointInfo(path=cand, timesteps=ts, backend="rlgym_ppo")
+        print(f"[FreestyleRL] Pinned checkpoint '{target}' not found; falling back to newest.")
+        return None
+
     def _maybe_load_latest_checkpoint(self, force: bool = False) -> None:
         now = time.time()
         if not force and (now - self.last_reload_check) < self.reload_interval:
             return
         self.last_reload_check = now
-        latest = find_latest_checkpoint(self.checkpoints_cpp_dir) or find_latest_checkpoint(self.checkpoints_dir)
+        latest = self._resolve_pinned_checkpoint() or find_latest_checkpoint(self.checkpoints_cpp_dir) or find_latest_checkpoint(self.checkpoints_dir)
         if latest is None:
             if force:
                 print(
