@@ -143,8 +143,8 @@ rewards:
   idle_penalty: -0.05             # Penalty per step for standing still / camping
 
   # --- Movement Mechanics & Fast Recoveries ---
-  wave_dash: 1.50                 # Flipping into the ground and gaining instant horizontal speed
-  zap_dash: 1.50                  # Front-wheel bounce into fast ground dash off landing
+  wave_dash: 0.30                 # Flipping into the ground and gaining instant horizontal speed
+  zap_dash: 0.30                  # Front-wheel bounce into fast ground dash off landing
   wall_dash: 1.40                 # Rapid dash while driving on the side/back wall for speed
   chain_dash: 1.80                # Performing 2+ dashes in quick succession (wall or ground chain)
   half_flip: 0.90                 # Fast backward-to-forward flip-cancel recovery turn
