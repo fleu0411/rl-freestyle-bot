@@ -13,7 +13,7 @@ GAME_KEYS = (
 KEYS = (
     "flip_reset", "multi_reset", "air_touch", "wall_takeoff", "wall_takeoff_air_touch",
     "empty_wall_jump", "wave_dash", "zap_dash", "wall_dash", "chain_dash", "half_flip",
-    "musty", "maktuf", "arsenal", "freestyle_goal", "goal",
+    "musty", "maktuf", "arsenal", "combo_dribble_reset", "combo_takeoff_dribble", "combo_takeoff_chain", "freestyle_goal", "goal",
 ) + GAME_KEYS
 _pending: Dict[str, int] = {k: 0 for k in KEYS}
 _active = False

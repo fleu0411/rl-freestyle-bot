@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 WINDOWS = os.name == "nt"
 NO_WINDOW = 0x08000000 if WINDOWS else 0
 

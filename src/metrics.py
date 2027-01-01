@@ -20,6 +20,7 @@ from .rewards.helpers import safe_norm
 EXTRA_KEYS = (
     "wall_takeoff_air_touch", "empty_wall_jump", "wave_dash", "zap_dash",
     "wall_dash", "chain_dash", "half_flip", "musty", "maktuf", "arsenal",
+    "combo_dribble_reset", "combo_takeoff_dribble", "combo_takeoff_chain",
 ) + event_bus.GAME_KEYS
 
 

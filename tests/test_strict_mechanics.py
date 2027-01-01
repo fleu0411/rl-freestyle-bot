@@ -138,7 +138,7 @@ def test_empty_wall_jump_is_penalized_once():
         p.step(air_car(dx=80 + i * 20, z=700, vel=(-300, 300, 200)), (0, 0, 100), (0, 0, 0))
         if "empty_wall_jump" in p.last:
             penalties.append(p.last["empty_wall_jump"])
-    assert penalties == [pytest.approx(-0.15)]
+    assert penalties == [pytest.approx(load_config()['rewards']['empty_wall_jump'])]
     assert p.count("wall_takeoff") == 0
     assert p.count("empty_wall_jump") == 1
 

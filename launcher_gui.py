@@ -453,6 +453,10 @@ def build_app(auto_resume: bool = False):
                 f"Dashes  {int(t.get('dashes', 0)):,}      "
                 f"Goals  {int(t.get('goals', 0)):,}      "
                 f"Goals/game  {float(s.get('goals_per_game', 0)):.2f}"
+                + "\n"
+                + f"Combos:   Dribble to reset  {int((s.get('extra_totals') or {}).get('combo_dribble_reset', 0)):,}      "
+                + f"Takeoff to dribble  {int((s.get('extra_totals') or {}).get('combo_takeoff_dribble', 0)):,}      "
+                + f"Full takeoff chain  {int((s.get('extra_totals') or {}).get('combo_takeoff_chain', 0)):,}"
             ))
             for key in ("setup", "start", "resume"):
                 self.buttons[key].configure(state="disabled" if running or self.busy else "normal")

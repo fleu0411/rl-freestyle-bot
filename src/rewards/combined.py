@@ -22,6 +22,7 @@ ANNEALED_KEYS = {
     "boost_pickup",
     "supersonic_speed",
     "air_dribble",
+    "combo_takeoff_dribble",
 }
 
 # Competitive keys eligible for zero-sum opponent blending
@@ -38,6 +39,9 @@ ZERO_SUM_KEYS = {
 NEW_REWARD_DEFAULTS = {
     "wall_takeoff_air_touch": 1.20,
     "empty_wall_jump": -0.15,
+    "combo_dribble_reset": 3.0,
+    "combo_takeoff_dribble": 0.8,
+    "combo_takeoff_chain": 4.0,
 }
 
 

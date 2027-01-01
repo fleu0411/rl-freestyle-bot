@@ -126,7 +126,7 @@ You can edit it directly from the GUI (**Edit Rewards**) or in any text editor. 
 #### Movement Mechanics & Fast Recoveries
 | Term | Default Weight | What behavior it pushes |
 |---|---:|---|
-| `wave_dash` | `1.20` | Rewards flipping into a floor landing with an instant horizontal speed burst (> 260 uu/s). |
+| `wave_dash` | `1.50` | Rewards flipping into a floor landing with an instant horizontal speed burst (> 260 uu/s). |
 | `zap_dash` | `1.50` | Rewards nose-down / partial-wheel landings followed immediately by a fast ground dash. |
 | `wall_dash` | `1.40` | Rewards rapid speed-gaining flips while staying attached to the side/back wall. |
 | `chain_dash` | `1.80` | Escalating bonus for chaining 2+ dashes within 1.25 seconds. |
@@ -141,7 +141,7 @@ You can edit it directly from the GUI (**Edit Rewards**) or in any text editor. 
 |---|---:|---|
 | `wall_takeoff` | `0.60` | The car touches the ball while on the wall, the ball leaves the wall, and the car jumps off within 0.5 seconds and stays within 400 uu of the ball for at least 0.4 seconds in the air. The whole sequence must finish within 1 second; a cooldown prevents repeated rewards. |
 | `wall_takeoff_air_touch` | `1.20` | Extra one-time bonus for a follow-up air touch after a confirmed wall takeoff. |
-| `empty_wall_jump` | `-0.15` | Jumping off a high wall while the ball is more than 800 uu away and not touching it afterward. Driving down the wall, landing, and recoveries are not penalized. Set to `0` to disable. |
+| `empty_wall_jump` | `-0.25` | Jumping off a high wall while the ball is more than 800 uu away and not touching it afterward. Driving down the wall, landing, and recoveries are not penalized. Set to `0` to disable. |
 | `air_touch` | `0.70` | Distinct controlled touches while both car and ball are well airborne, after the car has been in the air for several steps. |
 | `air_dribble` | `0.30` | Sustained airborne proximity under/behind the ball while carrying it upward/toward net. |
 | `flip_reset` | `6.00` | Regaining your flip mid-air via 4-wheel ball contact while airborne. |
@@ -150,7 +150,12 @@ You can edit it directly from the GUI (**Edit Rewards**) or in any text editor. 
 | `musty_flick` | `3.50` | Airborne backflip scoop from below/behind the ball generating a strong forward/upward pop toward net. |
 | `maktuf_reset` | `4.00` | Inverted/side-rolled underside scoop reset producing strong upward ball lift. |
 | `arsenal_reset` | `3.20` | Nose-down underside reset under the ball popping it upward/forward. |
+| `combo_dribble_reset` | `3.00` | Flip reset during, or within 1 second after, at least 6 steps of air dribbling following your own air touch. |
+| `combo_takeoff_dribble` | `0.80` | Strict wall takeoff followed by a new air touch and a sustained air dribble (annealed). |
+| `combo_takeoff_chain` | `4.00` | Strict wall takeoff, then air dribble, then flip reset without an opponent touch or landing. |
 | `freestyle_goal_bonus` | `8.00` | Big bonus (extra for multi-resets) for scoring within 4.5s of a freestyle mechanic. |
+
+Each combo pays once per airborne possession, with a 3-second cooldown. Landing on the arena, an opponent touch, or a demolition ends the possession. Combo rewards use the same space-awareness multiplier as other freestyle rewards.
 
 ---
 

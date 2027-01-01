@@ -143,7 +143,7 @@ rewards:
   idle_penalty: -0.05             # Penalty per step for standing still / camping
 
   # --- Movement Mechanics & Fast Recoveries ---
-  wave_dash: 1.20                 # Flipping into the ground and gaining instant horizontal speed
+  wave_dash: 1.50                 # Flipping into the ground and gaining instant horizontal speed
   zap_dash: 1.50                  # Front-wheel bounce into fast ground dash off landing
   wall_dash: 1.40                 # Rapid dash while driving on the side/back wall for speed
   chain_dash: 1.80                # Performing 2+ dashes in quick succession (wall or ground chain)
@@ -154,7 +154,7 @@ rewards:
   # --- Freestyle Mechanics (amplified by Space Awareness when opponent is far) ---
   wall_takeoff: 0.60              # Base reward: touch ball on wall, jump off after it, stay close in air
   wall_takeoff_air_touch: 1.20    # Extra bonus for touching the ball again in the air after that takeoff
-  empty_wall_jump: -0.15          # Jumping off a high wall far from the ball with no following touch
+  empty_wall_jump: -0.25          # Jumping off a high wall far from the ball with no following touch
   air_touch: 0.70                 # Controlled touches while both car & ball are well off the ground
   air_dribble: 0.30               # Sustained airborne control: staying close under/behind ball moving toward net
   flip_reset: 6.00                # Regaining flip mid-air via 4-wheel ball contact (huge milestone!)
@@ -163,6 +163,9 @@ rewards:
   musty_flick: 3.50               # Backflip scoop touch from below/behind ball generating strong forward/upward pop
   maktuf_reset: 4.00              # Upside-down/side-roll scoop reset with strong upward/forward ball lift
   arsenal_reset: 3.20             # Nose-down underside pop reset under the ball while airborne
+  combo_dribble_reset: 3.00       # Flip reset during or within 1 second of a sustained air dribble
+  combo_takeoff_dribble: 0.80     # Strict wall takeoff followed by a sustained air dribble (annealed)
+  combo_takeoff_chain: 4.00       # Wall takeoff -> air dribble -> flip reset in one airborne possession
   freestyle_goal_bonus: 8.00      # Massive bonus for scoring within 4s of an air dribble, reset, or musty!
 
 # ============================================================================

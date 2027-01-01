@@ -53,14 +53,14 @@ def test_upgrade_contains_all_fixes(old, new, starting):
         old.mkdir()
         archive = subprocess.check_output(["git", "archive", "v1.0.1"], cwd=ROOT)
         subprocess.run(["tar", "-x", "-C", str(old)], input=archive, check=True)
-    update.install(old, new, "v1.0.2", log=lambda _: None, stop=False)
+    update.install(old, new, "v" + (new / "VERSION").read_text().strip(), log=lambda _: None, stop=False)
     contains_fixes(old)
-    assert (old / "VERSION").read_text().strip() == "1.0.2"
+    assert (old / "VERSION").read_text().strip() == (new / "VERSION").read_text().strip()
 
 
 def test_newer_install_is_never_downgraded(old, new, monkeypatch):
-    update.install(old, new, "v1.0.2", log=lambda _: None, stop=False)
-    (old / "VERSION").write_text("1.0.3\n")
+    update.install(old, new, "v" + (new / "VERSION").read_text().strip(), log=lambda _: None, stop=False)
+    (old / "VERSION").write_text("9.0.0\n")
     (old / "train.py").write_text("# newer local training code\n")
     before = {p.relative_to(old): p.read_bytes() for p in old.rglob("*") if p.is_file()}
 
@@ -78,7 +78,7 @@ def test_newer_install_is_never_downgraded(old, new, monkeypatch):
 def test_local_code_changes_are_preserved(old, new, monkeypatch):
     custom = "# custom local fix\n" + (old / "train.py").read_text()
     (old / "train.py").write_text(custom)
-    update.install(old, new, "v1.0.2", log=lambda _: None, stop=False)
+    update.install(old, new, "v" + (new / "VERSION").read_text().strip(), log=lambda _: None, stop=False)
     assert (old / "train.py").read_text() == custom
     assert (old / "data/update_conflicts/train.py").read_bytes() == (new / "train.py").read_bytes()
 

@@ -53,7 +53,7 @@ def test_merge_preserves_user_edits_and_migrates_old_default():
     assert "# my setting" in merged
     assert data["rewards"]["wall_takeoff"] == 0.60
     assert data["rewards"]["wall_takeoff_air_touch"] == 1.20
-    assert data["rewards"]["empty_wall_jump"] == -0.15
+    assert data["rewards"]["empty_wall_jump"] == load_config()["rewards"]["empty_wall_jump"]
     assert data["wall_takeoff_detection"] == load_config()["wall_takeoff_detection"]
     assert update.merge_config(merged, new) == merged
 
@@ -92,7 +92,7 @@ def test_silent_update_preserves_local_data(tmp_path):
     make_archive(archive)
     result = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "update.py"), "--yes", "--root", str(root),
-         "--archive", str(archive), "--version", "v1.0.2"],
+         "--archive", str(archive), "--version", "v" + (ROOT / "VERSION").read_text().strip()],
         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -106,7 +106,7 @@ def test_silent_update_preserves_local_data(tmp_path):
     extracted = tmp_path / "extracted"
     extracted.mkdir()
     source = update.extract(archive.read_bytes(), extracted)
-    assert update.install(root, source, "v1.0.2", log=lambda _: None) is True
+    assert update.install(root, source, "v" + (ROOT / "VERSION").read_text().strip(), log=lambda _: None) is True
 
 
 def test_update_rejects_unsafe_archive(tmp_path):

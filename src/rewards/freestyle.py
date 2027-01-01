@@ -1,7 +1,7 @@
 """Freestyle mechanics rewards: wall takeoffs, air touches, air dribbles, flip resets, multi-resets, flip-after-reset, mustys, maktufs, arsenal resets, freestyle goals."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, Tuple
 
 import numpy as np
@@ -34,6 +34,16 @@ class _CarFreestyleState:
     last_air_contact_step: int = -999
     dribble_paid_steps: int = 0
     dribble_control_steps: int = 0
+    # Combo tracking for the current airborne possession.
+    combo_touch_step: int = -999
+    combo_dribble_steps: int = 0
+    combo_sustained_step: int = -999
+    combo_takeoff_step: int = -999
+    combo_chain_touched: bool = False
+    combo_chain_dribble_steps: int = 0
+    combo_chain_ready: bool = False
+    paid_combos: set = field(default_factory=set)
+    last_combo_steps: dict = field(default_factory=dict)
 
 
 class FreestyleRewards:
@@ -62,6 +72,17 @@ class FreestyleRewards:
                 prev_has_flip=bool(car.has_flip or car.can_flip),
                 prev_is_flipping=bool(car.is_flipping),
             )
+
+    @staticmethod
+    def _clear_combo_possession(st: _CarFreestyleState) -> None:
+        st.combo_touch_step = -999
+        st.combo_dribble_steps = 0
+        st.combo_sustained_step = -999
+        st.combo_takeoff_step = -999
+        st.combo_chain_touched = False
+        st.combo_chain_dribble_steps = 0
+        st.combo_chain_ready = False
+        st.paid_combos = set()
 
     def compute(
         self,
@@ -111,6 +132,13 @@ class FreestyleRewards:
             maktuf_r = 0.0
             arsenal_r = 0.0
             freestyle_goal_r = 0.0
+            combo_r = {
+                "combo_dribble_reset": 0.0,
+                "combo_takeoff_dribble": 0.0,
+                "combo_takeoff_chain": 0.0,
+            }
+            is_dribbling = False
+            is_flip_reset = False
 
             ev = {
                 "air_touch": 0,
@@ -121,6 +149,9 @@ class FreestyleRewards:
                 "maktuf": 0,
                 "arsenal": 0,
                 "freestyle_goal": 0,
+                "combo_dribble_reset": 0,
+                "combo_takeoff_dribble": 0,
+                "combo_takeoff_chain": 0,
             }
 
             if on_surface:
@@ -197,6 +228,7 @@ class FreestyleRewards:
                         st.dribble_paid_steps += 1
                     if st.air_dribble_steps >= 6:
                         st.last_freestyle_step = self.step_count
+                    is_dribbling = True
                 else:
                     st.air_dribble_steps = max(0, st.air_dribble_steps - 2)
 
@@ -307,6 +339,91 @@ class FreestyleRewards:
                     ev["musty"] = 1
 
                 # ----------------------------------------------------------
+                # Combos: each pays once per airborne possession
+                # ----------------------------------------------------------
+                now = self.step_count
+                if on_surface or opponent_touch:
+                    self._clear_combo_possession(st)
+                else:
+                    own_touch = touched and airborne
+
+                    def pay_combo(name: str) -> bool:
+                        if name in st.paid_combos:
+                            return False
+                        last = st.last_combo_steps.get(name, -999)
+                        if (now - last) * self.step_dt + 1e-6 < 3.0:
+                            return False
+                        st.paid_combos.add(name)
+                        st.last_combo_steps[name] = now
+                        combo_r[name] = float(fs_mult)
+                        ev[name] = 1
+                        return True
+
+                    # A dribble counts only after an earlier airborne touch by this car.
+                    had_own_touch = (
+                        st.combo_touch_step >= 0
+                        and (now - st.combo_touch_step) * self.step_dt <= 1.2
+                    )
+                    if is_dribbling and had_own_touch:
+                        if not is_flip_reset:
+                            st.combo_dribble_steps = min(45, st.combo_dribble_steps + 1)
+                    elif not is_dribbling:
+                        st.combo_dribble_steps = max(0, st.combo_dribble_steps - 2)
+
+                    if (
+                        is_dribbling and had_own_touch
+                        and st.combo_dribble_steps >= 6
+                        and st.air_dribble_steps >= 6
+                    ):
+                        st.combo_sustained_step = now
+
+                    if ev["wall_takeoff"] and airborne:
+                        st.combo_takeoff_step = now
+                        st.combo_chain_touched = False
+                        st.combo_chain_dribble_steps = 0
+                        st.combo_chain_ready = False
+
+                    if st.combo_takeoff_step >= 0:
+                        if (now - st.combo_takeoff_step) * self.step_dt > 5.0:
+                            st.combo_takeoff_step = -999
+                            st.combo_chain_touched = False
+                            st.combo_chain_dribble_steps = 0
+                            st.combo_chain_ready = False
+                        elif now > st.combo_takeoff_step:
+                            if is_dribbling and st.combo_chain_touched and not is_flip_reset:
+                                st.combo_chain_dribble_steps += 1
+                            elif not is_dribbling:
+                                st.combo_chain_dribble_steps = 0
+                            if st.combo_chain_dribble_steps >= 6 and not st.combo_chain_ready:
+                                st.combo_chain_ready = True
+                                pay_combo("combo_takeoff_dribble")
+                            if own_touch and not is_flip_reset:
+                                st.combo_chain_touched = True
+
+                    if is_flip_reset and own_touch and had_own_touch:
+                        if (
+                            st.combo_sustained_step >= 0
+                            and (now - st.combo_sustained_step) * self.step_dt <= 1.0 + 1e-6
+                        ):
+                            pay_combo("combo_dribble_reset")
+                        if (
+                            st.combo_takeoff_step >= 0
+                            and st.combo_chain_ready
+                            and st.combo_chain_touched
+                            and now > st.combo_takeoff_step
+                        ):
+                            pay_combo("combo_takeoff_chain")
+                        # Another combo needs a new dribble after this reset.
+                        st.combo_sustained_step = -999
+                        st.combo_dribble_steps = 0
+                        st.combo_chain_ready = False
+                        st.combo_chain_dribble_steps = 0
+                        st.combo_takeoff_step = -999
+
+                    if own_touch:
+                        st.combo_touch_step = now
+
+                # ----------------------------------------------------------
                 # 7. Freestyle Goal Bonus (scoring within 4.5s of a freestyle play)
                 # ----------------------------------------------------------
                 if state.goal_scored and state.scoring_team == car.team_num:
@@ -315,6 +432,9 @@ class FreestyleRewards:
                         bonus_scale = 1.0 + 0.5 * min(3, st.last_freestyle_resets)
                         freestyle_goal_r = bonus_scale
                         ev["freestyle_goal"] = 1
+
+            if car.is_demoed or state.goal_scored:
+                self._clear_combo_possession(st)
 
             # Update per-car history
             st.prev_on_ground = bool(on_surface)
@@ -336,6 +456,7 @@ class FreestyleRewards:
                 "maktuf_reset": maktuf_r,
                 "arsenal_reset": arsenal_r,
                 "freestyle_goal_bonus": freestyle_goal_r,
+                **combo_r,
             }
             events[aid] = ev
 
