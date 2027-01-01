@@ -42,6 +42,7 @@ enum class CoconutTerm : int {
     DefensiveClear,
     Kickoff,
     RoofDribble,
+    SpeedFlip,
     Count
 };
 
@@ -72,7 +73,8 @@ inline const char* CoconutTermName(int idx) {
         "shot_on_target",
         "defensive_clear",
         "kickoff",
-        "roof_dribble"
+        "roof_dribble",
+        "speed_flip"
     };
     if (idx < 0 || idx >= kNumCoconutTerms) return "unknown";
     return kNames[idx];
@@ -267,6 +269,33 @@ public:
         // Last step the ball was balanced on the roof (strict), and how long that carry lasted.
         int last_roof_bal_step = -999;
         int roof_carry_len = 0;
+
+        // Speed flip (dodge that adds useful velocity)
+        bool left_ground_from_floor = false;
+        bool sf_active = false;
+        int sf_start = -999;
+        Vec sf_dir{0, 0, 0};
+        float sf_base = 0.0f;
+        int last_sf_reward_step = -9999;
+        bool sf_watch_landing = false;
+        int sf_dodge_step = -999;
+        int sf_bad_land_step = -999;
+        bool sf_bad_pending = false;
+
+        // Kickoff approach tracking
+        bool ko_dodge = false;
+        int ko_dodge_step = -999;
+        float ko_dodge_base_fwd = 0.0f;
+        bool ko_dodge_diag = false;
+        bool ko_dodge_paid = false;
+        bool ko_cancel_paid = false;
+        float ko_prev_dist = -1.0f;
+        int ko_paid_steps = 0;
+
+        // Wall touch / air dribble anti-farm
+        int last_wall_touch_step = -9999;
+        float ad_best_progress = -10000.0f;
+        int ad_paid_touches = 0;
     };
 
     std::unordered_map<uint32_t, CarState> cars;
@@ -313,6 +342,7 @@ public:
         w[(int)CoconutTerm::EmptyWallJump]     = cfg.GetWeight("empty_wall_jump", -1.0f);
         w[(int)CoconutTerm::ShotOnTarget]      = cfg.GetWeight("shot_on_target", 30.0f);
         w[(int)CoconutTerm::DefensiveClear]    = cfg.GetWeight("defensive_clear", 24.0f);
+        w[(int)CoconutTerm::SpeedFlip]         = cfg.GetWeight("speed_flip", 7.0f);
     }
 
     void Reset(const RLGC::GameState& initialState) override {
@@ -478,7 +508,8 @@ public:
                 const bool ahead_of_ball = (pos.y - bpos.y) * pace_dir > 150.0f;
                 const bool ball_incoming = bvel.Dot(to_own) > 250.0f;
                 if (!ball_threat && !ball_incoming && !ahead_of_ball) {
-                    const float pace = std::clamp((speed - 1000.0f) / 1300.0f, 0.0f, 1.0f);
+                    // Ramp starts at 1300 (was 1000) so the pay gradient favours ~1800-2300 uu/s.
+                    const float pace = std::clamp((speed - 1300.0f) / 1000.0f, 0.0f, 1.0f);
                     stb += 0.6f * pace;
                     // Hesitation: slow (<500 uu/s) while close to a non-threatening ball and not
                     // carrying it on the roof. Small, and never applied while defending.
@@ -643,16 +674,35 @@ public:
                     wt[(int)CoconutTerm::AerialTouch] = at_val * w[(int)CoconutTerm::AerialTouch];
                     s.last_air_touch_step = now;
                     s.air_dribble_touches++;
-                    if (stats) stats->air_touches.fetch_add(1, std::memory_order_relaxed);
+                    if (stats) {
+                        stats->air_touches.fetch_add(1, std::memory_order_relaxed);
+                        stats->aerial_touches.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
 
                 // 13. Touch-gated air dribble (follow-up airborne touches + brief carry toward opponent net)
                 if (airborne && bpos.z > 280.0f && pos.z > 200.0f && s.air_dribble_touches >= 1) {
                     bool recent_at = (now - s.last_air_touch_step) <= std::max(2, (int)std::lround(0.55f / dt));
+                    if (s.air_dribble_touches <= 1 && touched) {
+                        s.ad_best_progress = bpos.y * ((car.team == Team::BLUE) ? 1.0f : -1.0f);
+                        s.ad_paid_touches = 0;
+                    }
                     if (recent_at && dist_ball < 260.0f && vel_to_goal > 0.05f) {
-                        float ad = (touched && s.air_dribble_touches >= 2)
-                            ? (0.60f + 0.60f * vel_to_goal)
-                            : (0.12f * (0.4f + 0.6f * vel_to_goal));
+                        const float prog = bpos.y * ((car.team == Team::BLUE) ? 1.0f : -1.0f);
+                        float ad = 0.0f;
+                        if (touched && s.air_dribble_touches >= 2) {
+                            // Follow-up touch pays only if the ball got further toward the opponent
+                            // goal since the last paid air touch, and at most 4 paid touches per carry.
+                            if (prog > s.ad_best_progress + 120.0f && s.ad_paid_touches < 4) {
+                                ad = 0.60f + 0.60f * vel_to_goal;
+                                s.ad_best_progress = prog;
+                                s.ad_paid_touches++;
+                                if (stats) stats->air_dribble_touches.fetch_add(1, std::memory_order_relaxed);
+                            }
+                        } else if (!touched && prog >= s.ad_best_progress - 50.0f) {
+                            // Brief carry between touches: only while not losing ground.
+                            ad = 0.12f * (0.4f + 0.6f * vel_to_goal);
+                        }
                         wt[(int)CoconutTerm::AirDribble] = ad * w[(int)CoconutTerm::AirDribble];
                     }
                 }
@@ -750,6 +800,29 @@ public:
                         wt[(int)CoconutTerm::WallPopSetup] = 1.0f * w[(int)CoconutTerm::WallPopSetup];
                         s.wall_pop_armed = false;
                         if (stats) stats->wall_takeoff_air_touch.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+
+                // 18b. Wall touch that sends the ball toward the opponent half (side or back wall).
+                // Counted in wall_pop_setup. Pays once per touch with a 1 s cooldown, scaled by how
+                // goalward the ball leaves; nothing for wall touches that send it back toward our half.
+                {
+                    const float wdir = (car.team == Team::BLUE) ? 1.0f : -1.0f;
+                    const bool ball_near_wall = (RLGC::CommonValues::SIDE_WALL_X - std::fabs(bpos.x)) < 320.0f
+                                             || (RLGC::CommonValues::BACK_WALL_Y - std::fabs(bpos.y)) < 320.0f;
+                    const bool car_at_wall = on_wall || s.prev_on_wall
+                        || (RLGC::CommonValues::SIDE_WALL_X - std::fabs(pos.x)) < 300.0f
+                        || (RLGC::CommonValues::BACK_WALL_Y - std::fabs(pos.y)) < 300.0f;
+                    if (touched && ball_near_wall && car_at_wall && bpos.z > 120.0f
+                        && (now - s.last_wall_touch_step) >= std::max(4, (int)std::lround(1.0f / dt))) {
+                        s.last_wall_touch_step = now;
+                        if (stats) stats->wall_touches.fetch_add(1, std::memory_order_relaxed);
+                        const float goalward = bvel.y * wdir;
+                        const float gained = (bvel.y - prev_ball_vel.y) * wdir;
+                        if (goalward > 300.0f && gained > 150.0f) {
+                            float wv = 0.35f + 0.65f * std::min(1.0f, goalward / 1800.0f);
+                            wt[(int)CoconutTerm::WallPopSetup] += wv * w[(int)CoconutTerm::WallPopSetup];
+                        }
                     }
                 }
 
@@ -863,6 +936,86 @@ public:
                 }
             }
 
+            // 22. Speed flip: a dodge that adds useful velocity toward the current target.
+            // Target = ball when attacking/challenging; own goal side when recovering/shadowing.
+            // Requires >800 uu from the ball and a jump that started from the floor. Pays on the
+            // gain (>300 uu/s within ~0.6 s), scaled by the gain, max once per 1.5 s.
+            // Small penalty if the dodge ends on the roof/side and the car is not back on its
+            // wheels within 1 s.
+            const bool sf_flip_triggered = (car.isFlipping && !s.prev_is_flipping)
+                                        || (car.hasFlipped && !s.prev_has_flipped);
+            if (!car.isDemoed) {
+                const float sf_dir_sign = (car.team == Team::BLUE) ? 1.0f : -1.0f;
+                if (s.prev_on_surface && !surface) {
+                    s.left_ground_from_floor = !s.prev_on_wall && s.prev_z < 120.0f;
+                }
+                if (sf_flip_triggered && airborne && s.left_ground_from_floor && dist_ball > 800.0f
+                    && !s.sf_active) {
+                    const bool ball_toward_own = bvel.Dot(to_own) > 250.0f;
+                    const bool ahead_of_ball = (pos.y - bpos.y) * sf_dir_sign > 150.0f;
+                    const bool recovering = ball_toward_own || ahead_of_ball;
+                    Vec target_dir;
+                    if (recovering) {
+                        Vec own = OwnGoalPos(car);
+                        // Goal-side recovery point: toward own goal but not past it.
+                        target_dir = SafeUnit(Vec(own.x * 0.5f, own.y, 0) - Vec(pos.x, pos.y, 0));
+                    } else {
+                        target_dir = SafeUnit(Vec(bpos.x - pos.x, bpos.y - pos.y, 0));
+                    }
+                    s.sf_active = true;
+                    s.sf_start = now;
+                    s.sf_dir = target_dir;
+                    s.sf_base = Vec(vel.x, vel.y, 0).Dot(target_dir);
+                    s.sf_watch_landing = true;
+                    s.sf_dodge_step = now;
+                    s.sf_bad_pending = false;
+                }
+                const int sf_win = std::max(3, (int)std::lround(0.60f / dt));
+                if (s.sf_active) {
+                    if ((now - s.sf_start) > sf_win || touched) {
+                        s.sf_active = false;
+                    } else {
+                        float comp = Vec(vel.x, vel.y, 0).Dot(s.sf_dir);
+                        float gain = comp - s.sf_base;
+                        const int sf_cd = std::max(6, (int)std::lround(1.5f / dt));
+                        if (gain > 300.0f && (now - s.last_sf_reward_step) >= sf_cd) {
+                            float v = std::min(1.5f, gain / 500.0f);
+                            wt[(int)CoconutTerm::SpeedFlip] += v * w[(int)CoconutTerm::SpeedFlip];
+                            s.last_sf_reward_step = now;
+                            s.sf_active = false;
+                            if (stats) stats->speed_flips.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                // Bad landing after any dodge that started from the floor
+                if (sf_flip_triggered && airborne && s.left_ground_from_floor) {
+                    s.sf_watch_landing = true;
+                    s.sf_dodge_step = now;
+                }
+                const int one_sec = std::max(4, (int)std::lround(1.0f / dt));
+                if (s.sf_watch_landing && surface && (now - s.sf_dodge_step) >= 2) {
+                    s.sf_watch_landing = false;
+                    if (up.z < 0.3f) {
+                        s.sf_bad_pending = true;
+                        s.sf_bad_land_step = now;
+                    }
+                } else if (s.sf_watch_landing && (now - s.sf_dodge_step) > std::max(8, (int)std::lround(2.5f / dt))) {
+                    s.sf_watch_landing = false;
+                }
+                if (s.sf_bad_pending) {
+                    if (up.z > 0.7f && surface) {
+                        s.sf_bad_pending = false; // recovered
+                    } else if ((now - s.sf_bad_land_step) >= one_sec) {
+                        wt[(int)CoconutTerm::SpeedFlip] -= 0.35f * w[(int)CoconutTerm::SpeedFlip];
+                        s.sf_bad_pending = false;
+                    }
+                }
+            } else {
+                s.sf_active = false;
+                s.sf_watch_landing = false;
+                s.sf_bad_pending = false;
+            }
+
             if (car.isDemoed) s.roof_steps = 0;
 
             // Sum competitive vs individual terms
@@ -942,6 +1095,10 @@ public:
                 if (touchers[0] + touchers[1] > 0) {
                     if (elapsed <= 5.0f) {
                         kickoff_first_step = now;
+                        if (stats) {
+                            stats->kickoff_first_touch_count.fetch_add(1, std::memory_order_relaxed);
+                            stats->AddAtomicDouble(stats->kickoff_first_touch_time_sum, (double)elapsed);
+                        }
                         const bool contested = touched_team[0] && touched_team[1];
                         for (size_t i = 0; i < n; ++i) {
                             const auto& p = state.players[i];
@@ -991,6 +1148,76 @@ public:
                     }
                     kickoff_active = false;
                 }
+            }
+        }
+
+        // Kickoff approach (until first touch, first ~1.5 s): zero-sum via the kickoff term.
+        // Rewards closing on the ball and holding boost, pays a dodge that raises forward speed,
+        // with a bonus for a diagonal dodge plus a quick flip-cancel (pitch back to level within
+        // ~0.35 s, car upright, speed > ~1700). Penalizes stopping or turning away.
+        if (kickoff_active && kickoff_first_step < 0 && (now * dt) <= 1.5f) {
+            auto addKO = [&](size_t idx, float value) {
+                const float r = value * w[(int)CoconutTerm::Kickoff];
+                const int k = (int)CoconutTerm::Kickoff;
+                raw_w[idx][k] += r;
+                out.weighted_terms[idx][k] += r;
+                comp_sum[idx] += r;
+            };
+            const int cancel_win = std::max(2, (int)std::lround(0.35f / dt));
+            for (size_t i = 0; i < n; ++i) {
+                const auto& car = state.players[i];
+                auto& s = cars[car.carId];
+                if (car.isDemoed) continue;
+                const Vec& pos = car.pos;
+                const Vec& vel = car.vel;
+                const Vec& fwd = car.rotMat.forward;
+                float speed = SafeNorm(vel);
+                float dist = SafeNorm2D(bpos - pos);
+                Vec to_ball = SafeUnit(Vec(bpos.x - pos.x, bpos.y - pos.y, 0));
+                float v_close = Vec(vel.x, vel.y, 0).Dot(to_ball);
+                float facing = Vec(fwd.x, fwd.y, 0).Dot(to_ball);
+                float val = 0.0f;
+                // Closing: distance covered toward the ball this step, relative pace.
+                if (s.ko_prev_dist >= 0.0f) {
+                    float closed = s.ko_prev_dist - dist;
+                    val += 0.010f * std::clamp(closed / 60.0f, -1.0f, 1.5f);
+                }
+                s.ko_prev_dist = dist;
+                val += 0.020f * std::clamp(v_close / 2300.0f, -1.0f, 1.0f);
+                // Boost held on approach
+                if (car.lastControls.boost > 0.5f && car.boost > 0.0f && v_close > 300.0f) val += 0.012f;
+                // Stopping or turning away
+                if (speed < 400.0f && (now * dt) > 0.5f) val -= 0.030f;
+                if (facing < 0.0f) val -= 0.030f;
+
+                bool flip_now = (car.isFlipping && !s.prev_is_flipping) || (car.hasFlipped && !s.prev_has_flipped);
+                if (flip_now && !s.ko_dodge && dist > 500.0f) {
+                    s.ko_dodge = true;
+                    s.ko_dodge_step = now;
+                    s.ko_dodge_base_fwd = Vec(vel.x, vel.y, 0).Dot(to_ball);
+                    const float tx = car.flipRelTorque.x, ty = car.flipRelTorque.y;
+                    s.ko_dodge_diag = (std::fabs(tx) > 0.3f && ty > 0.3f);
+                    s.ko_dodge_paid = false;
+                    s.ko_cancel_paid = false;
+                }
+                if (s.ko_dodge) {
+                    const int since = now - s.ko_dodge_step;
+                    float fwd_comp = Vec(vel.x, vel.y, 0).Dot(to_ball);
+                    float gain = fwd_comp - s.ko_dodge_base_fwd;
+                    if (!s.ko_dodge_paid && since <= std::max(3, (int)std::lround(0.6f / dt)) && gain > 250.0f) {
+                        val += 0.25f * std::min(1.5f, gain / 500.0f);
+                        s.ko_dodge_paid = true;
+                        if (stats) stats->kickoff_speedflips.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    // Flip cancel: diagonal dodge, nose brought back to level quickly, upright, fast.
+                    if (s.ko_dodge_paid && !s.ko_cancel_paid && s.ko_dodge_diag && since >= 1 && since <= cancel_win
+                        && std::fabs(fwd.z) < 0.25f && car.rotMat.up.z > 0.7f && speed > 1700.0f) {
+                        val += 0.20f;
+                        s.ko_cancel_paid = true;
+                    }
+                    if (since > std::max(4, (int)std::lround(0.7f / dt))) s.ko_dodge = false;
+                }
+                if (val != 0.0f) addKO(i, val);
             }
         }
 

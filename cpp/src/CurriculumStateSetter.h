@@ -93,6 +93,34 @@ public:
         car->SetState(cs);
     }
 
+    static Vec SafeDir2(Vec v) {
+        v.z = 0;
+        float n = std::sqrt(v.x * v.x + v.y * v.y);
+        if (n < 1e-3f) return Vec(0, 1, 0);
+        return Vec(v.x / n, v.y / n, 0);
+    }
+
+    // Place a car with an explicit orientation (forward + up), used for wall poses.
+    static void SetCarBasis(Car* car, Vec pos, Vec vel, Vec fwd, Vec up, float boost) {
+        CarState cs = car->GetState();
+        cs.pos = pos;
+        cs.vel = vel;
+        cs.angVel = Vec(0, 0, 0);
+        fwd = fwd.Normalized();
+        up = (up - fwd * up.Dot(fwd)).Normalized();
+        cs.rotMat.forward = fwd;
+        cs.rotMat.up = up;
+        cs.rotMat.right = fwd.Cross(up);
+        cs.boost = std::clamp(boost, 0.0f, 100.0f);
+        cs.isDemoed = false;
+        cs.hasJumped = false;
+        cs.hasDoubleJumped = false;
+        cs.hasFlipped = false;
+        cs.isJumping = false;
+        cs.isFlipping = false;
+        car->SetState(cs);
+    }
+
     void PlaceDefenders(const std::vector<Car*>& cars, Car* attacker, float attack_sign, bool far_space) {
         constexpr float PI = 3.14159265358979323846f;
         for (Car* car : cars) {
@@ -167,71 +195,101 @@ public:
             );
             PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.5f);
         } else if (scenario == ScenarioKind::WallRollSetup) {
-            float wx = side * (RLGC::CommonValues::SIDE_WALL_X - 240.0f);
-            float by = attack_sign * RandUniform(-600.0f, 1400.0f);
-            float bz = RandUniform(280.0f, 620.0f);
-            SetBall(arena,
-                Vec(wx, by, bz),
-                Vec(side * 120.0f, attack_sign * RandUniform(350.0f, 750.0f), RandUniform(380.0f, 700.0f))
-            );
-            float yaw = std::atan2(attack_sign * 0.8f, side * 0.6f);
-            SetCarPose(
-                attacker,
-                Vec(side * (RLGC::CommonValues::SIDE_WALL_X - 420.0f), by - attack_sign * RandUniform(280.0f, 520.0f), std::max(25.0f, bz - 220.0f)),
-                Vec(side * 300.0f, attack_sign * RandUniform(550.0f, 950.0f), 250.0f),
-                0.15f, yaw, 0.0f, RandUniform(75.0f, 100.0f)
-            );
-            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.75f);
+            // Wall hit drill: ball rolling up / along, or resting on, a side wall or the
+            // opponent's back wall, with the car on the ground (sometimes already on the wall) near it.
+            const float SW = RLGC::CommonValues::SIDE_WALL_X;
+            const float BW = RLGC::CommonValues::BACK_WALL_Y;
+            const bool back = Rand01() < 0.30f;
+            const bool resting = Rand01() < 0.30f;
+            Vec bpos, bvel, cpos, cvel, fwd, up;
+            if (!back) {
+                float bz = resting ? RandUniform(150.0f, 420.0f) : RandUniform(220.0f, 700.0f);
+                float by = attack_sign * RandUniform(-1800.0f, 2200.0f);
+                bpos = Vec(side * (SW - 93.15f - 2.0f), by, bz);
+                if (resting)
+                    bvel = Vec(0, attack_sign * RandUniform(0.0f, 120.0f), RandUniform(-40.0f, 40.0f));
+                else
+                    bvel = Vec(side * RandUniform(0.0f, 80.0f), attack_sign * RandUniform(300.0f, 900.0f), RandUniform(150.0f, 650.0f));
+                bool car_on_wall = Rand01() < 0.30f;
+                if (car_on_wall) {
+                    cpos = Vec(side * (SW - 17.0f), by - attack_sign * RandUniform(250.0f, 600.0f), std::max(200.0f, bz - RandUniform(80.0f, 260.0f)));
+                    fwd = Vec(0, attack_sign, 0.25f);
+                    up = Vec(-side, 0, 0);
+                    cvel = Vec(side * 60.0f, attack_sign * RandUniform(500.0f, 1000.0f), RandUniform(0.0f, 250.0f));
+                } else {
+                    cpos = Vec(side * (SW - RandUniform(350.0f, 900.0f)), by - attack_sign * RandUniform(500.0f, 1100.0f), 17.0f);
+                    fwd = SafeDir2(bpos - cpos);
+                    up = Vec(0, 0, 1);
+                    cvel = fwd * RandUniform(700.0f, 1400.0f);
+                }
+            } else {
+                // Opponent back wall (the wall behind the opponent's goal).
+                float bx = side * RandUniform(1100.0f, 2700.0f);
+                float bz = resting ? RandUniform(150.0f, 420.0f) : RandUniform(250.0f, 750.0f);
+                bpos = Vec(bx, attack_sign * (BW - 93.15f - 2.0f), bz);
+                if (resting)
+                    bvel = Vec(RandUniform(-80.0f, 80.0f), 0, RandUniform(-40.0f, 40.0f));
+                else
+                    bvel = Vec(-side * RandUniform(200.0f, 700.0f), attack_sign * RandUniform(0.0f, 80.0f), RandUniform(150.0f, 600.0f));
+                cpos = Vec(bx + side * RandUniform(100.0f, 500.0f), attack_sign * (BW - RandUniform(700.0f, 1400.0f)), 17.0f);
+                fwd = SafeDir2(bpos - cpos);
+                up = Vec(0, 0, 1);
+                cvel = fwd * RandUniform(700.0f, 1400.0f);
+            }
+            SetBall(arena, bpos, bvel);
+            SetCarBasis(attacker, cpos, cvel, fwd, up, RandUniform(30.0f, 80.0f));
+            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.6f);
         } else if (scenario == ScenarioKind::WallUnderBall) {
-            float wx = side * (RLGC::CommonValues::SIDE_WALL_X - 110.0f);
-            float by = attack_sign * RandUniform(-200.0f, 1800.0f);
-            float bz = RandUniform(650.0f, 1050.0f);
-            SetBall(arena,
-                Vec(wx - side * 40.0f, by, bz),
-                Vec(-side * RandUniform(60.0f, 180.0f), attack_sign * RandUniform(250.0f, 600.0f), RandUniform(250.0f, 520.0f))
-            );
-            float roll = -side * (PI * 0.5f);
-            float yaw = (attack_sign > 0.0f) ? (PI * 0.5f) : (-PI * 0.5f);
-            SetCarPose(
-                attacker,
-                Vec(side * (RLGC::CommonValues::SIDE_WALL_X - 30.0f), by - attack_sign * 160.0f, bz - 220.0f),
-                Vec(0.0f, attack_sign * RandUniform(400.0f, 800.0f), RandUniform(350.0f, 650.0f)),
-                0.55f, yaw, roll, RandUniform(80.0f, 100.0f)
-            );
-            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.80f);
+            // Off-wall drill: car driving on a side wall, ball just popped off that wall above/ahead of it.
+            const float SW = RLGC::CommonValues::SIDE_WALL_X;
+            float by = attack_sign * RandUniform(-1200.0f, 1800.0f);
+            float bz = RandUniform(550.0f, 1100.0f);
+            float off = RandUniform(160.0f, 420.0f);
+            Vec bpos(side * (SW - 93.15f - off), by + attack_sign * RandUniform(50.0f, 350.0f), bz + RandUniform(80.0f, 300.0f));
+            Vec bvel(-side * RandUniform(250.0f, 650.0f), attack_sign * RandUniform(250.0f, 750.0f), RandUniform(150.0f, 500.0f));
+            SetBall(arena, bpos, bvel);
+            float cz = std::max(220.0f, bz - RandUniform(120.0f, 320.0f));
+            Vec cpos(side * (SW - 17.0f), by - attack_sign * RandUniform(0.0f, 200.0f), cz);
+            Vec fwd(0, attack_sign, RandUniform(0.3f, 0.9f));
+            Vec up(-side, 0, 0);
+            Vec cvel(side * 60.0f, attack_sign * RandUniform(500.0f, 1000.0f), RandUniform(250.0f, 600.0f));
+            SetCarBasis(attacker, cpos, cvel, fwd, up, RandUniform(50.0f, 100.0f));
+            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.7f);
         } else if (scenario == ScenarioKind::AirDribbleSetup) {
-            float bx = side * RandUniform(400.0f, 2200.0f);
-            float by = attack_sign * RandUniform(-400.0f, 1800.0f);
-            float bz = RandUniform(750.0f, 1250.0f);
-            float bvx = -side * RandUniform(150.0f, 450.0f);
-            float bvy = attack_sign * RandUniform(450.0f, 850.0f);
-            float bvz = RandUniform(150.0f, 420.0f);
-            SetBall(arena, Vec(bx, by, bz), Vec(bvx, bvy, bvz));
-            float yaw = std::atan2(bvy, bvx);
-            SetCarPose(
-                attacker,
-                Vec(bx - bvx * 0.22f, by - bvy * 0.22f, bz - RandUniform(140.0f, 230.0f)),
-                Vec(bvx * 1.05f, bvy * 1.05f, bvz + 120.0f),
-                0.45f, yaw, 0.0f, RandUniform(80.0f, 100.0f)
-            );
-            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.80f);
+            // Air dribble drill: ball in the air ahead of / above the car, both moving toward the opponent half.
+            float bx = side * RandUniform(300.0f, 2400.0f);
+            float by = attack_sign * RandUniform(-1500.0f, 1500.0f);
+            float bz = RandUniform(450.0f, 1000.0f);
+            Vec bvel(-side * RandUniform(0.0f, 300.0f), attack_sign * RandUniform(400.0f, 900.0f), RandUniform(-100.0f, 300.0f));
+            SetBall(arena, Vec(bx, by, bz), bvel);
+            bool from_ground = Rand01() < 0.35f;
+            float back = RandUniform(120.0f, 320.0f);
+            Vec cpos, cvel, fwd;
+            if (from_ground) {
+                cpos = Vec(bx - bvel.x * 0.3f, by - attack_sign * (back + 350.0f), 17.0f);
+                cvel = Vec(bvel.x, attack_sign * RandUniform(900.0f, 1400.0f), 0);
+                fwd = Vec(bvel.x * 0.3f, attack_sign, 0.35f);
+            } else {
+                cpos = Vec(bx - bvel.x * 0.2f, by - attack_sign * back, std::max(120.0f, bz - RandUniform(120.0f, 260.0f)));
+                cvel = Vec(bvel.x, attack_sign * RandUniform(600.0f, 1100.0f), RandUniform(150.0f, 450.0f));
+                fwd = Vec(bvel.x * 0.3f, attack_sign, 0.45f);
+            }
+            SetCarBasis(attacker, cpos, cvel, fwd, Vec(0, 0, 1), RandUniform(35.0f, 80.0f));
+            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.7f);
         } else if (scenario == ScenarioKind::HighAerialReset) {
-            float bx = side * RandUniform(200.0f, 1600.0f);
-            float by = attack_sign * RandUniform(200.0f, 2400.0f);
-            float bz = RandUniform(1050.0f, 1550.0f);
-            float bvx = -side * RandUniform(80.0f, 320.0f);
-            float bvy = attack_sign * RandUniform(350.0f, 750.0f);
-            float bvz = RandUniform(80.0f, 320.0f);
-            SetBall(arena, Vec(bx, by, bz), Vec(bvx, bvy, bvz));
-            float yaw = std::atan2(bvy, bvx);
+            // Reset drill: high ball near the car, full boost, car under the ball (half the time rolled over).
+            float bx = side * RandUniform(200.0f, 1800.0f);
+            float by = attack_sign * RandUniform(-800.0f, 2000.0f);
+            float bz = RandUniform(1000.0f, 1600.0f);
+            Vec bvel(-side * RandUniform(0.0f, 250.0f), attack_sign * RandUniform(200.0f, 650.0f), RandUniform(-50.0f, 250.0f));
+            SetBall(arena, Vec(bx, by, bz), bvel);
+            Vec cpos(bx - bvel.x * 0.2f + RandUniform(-60.0f, 60.0f), by - attack_sign * RandUniform(80.0f, 260.0f), bz - RandUniform(170.0f, 300.0f));
+            Vec cvel(bvel.x, bvel.y, bvel.z + RandUniform(150.0f, 400.0f));
             bool inverted = Rand01() < 0.5f;
-            SetCarPose(
-                attacker,
-                Vec(bx - bvx * 0.25f, by - bvy * 0.25f, bz - RandUniform(190.0f, 310.0f)),
-                Vec(bvx * 1.05f, bvy * 1.05f, bvz + 180.0f),
-                0.35f, yaw, inverted ? PI : 0.0f, RandUniform(85.0f, 100.0f)
-            );
-            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.85f);
+            Vec fwd(0, attack_sign, inverted ? -0.2f : 0.35f);
+            Vec up = inverted ? Vec(0, 0, -1) : Vec(0, 0, 1);
+            SetCarBasis(attacker, cpos, cvel, fwd, up, 100.0f);
+            PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.8f);
         }
     }
 };

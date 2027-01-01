@@ -305,8 +305,9 @@ static void TestKickoffRewards() {
         float sumB = 0.0f, sumO = 0.0f;
         for (int i = 0; i < waitSteps; ++i) {
             auto r = sys.ComputeDetailed(initial, false);
-            CHECK(r.weighted_terms[0][k] == 0.0f && r.weighted_terms[1][k] == 0.0f,
-                  "No kickoff reward before the first touch");
+            // Approach shaping is allowed before the first touch, but symmetric starts stay symmetric.
+            CHECK(std::fabs(r.weighted_terms[0][k] - r.weighted_terms[1][k]) < 1e-4f,
+                  "Kickoff approach reward is symmetric before the first touch");
         }
         auto first = sys.ComputeDetailed(MakeState({0, 0, 93}, {0, resultV, 0}, {blue, orange}), false);
         firstBlue = first.weighted_terms[0][k];

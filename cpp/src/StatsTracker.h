@@ -73,8 +73,15 @@ struct StatsTracker {
     std::atomic<int64_t> ground_pushes{0};
     std::atomic<int64_t> flicks{0};
     std::atomic<int64_t> saves_clears{0};
+    std::atomic<int64_t> wall_touches{0};
+    std::atomic<int64_t> aerial_touches{0};
+    std::atomic<int64_t> air_dribble_touches{0};
+    std::atomic<int64_t> speed_flips{0};
+    std::atomic<int64_t> kickoff_speedflips{0};
+    std::atomic<int64_t> kickoff_first_touch_count{0};
+    std::atomic<double> kickoff_first_touch_time_sum{0.0};
     std::atomic<double> current_lr{0.0002};
-    static constexpr int kRewardShareTerms = 24;
+    static constexpr int kRewardShareTerms = 25;
     std::atomic<double> reward_abs_sum[kRewardShareTerms] = {};
     int64_t prev_ball_touches = 0;
     int64_t prev_empty_wall_jump = 0;
@@ -254,7 +261,8 @@ struct StatsTracker {
             "demo_attack", "shadow_defense", "recover_1v1", "aerial_touch",
             "air_dribble", "flip_reset_gated", "flick", "pressure_flick",
             "musty_flick", "wall_pop_setup", "chain_dash_progress", "empty_wall_jump",
-            "shot_on_target", "defensive_clear", "kickoff", "roof_dribble"
+            "shot_on_target", "defensive_clear", "kickoff", "roof_dribble",
+            "speed_flip"
         };
         double term_vals[kRewardShareTerms];
         double total_abs = 0.0;
@@ -349,6 +357,13 @@ struct StatsTracker {
                 {"ground_pushes", ground_pushes.load(std::memory_order_relaxed)},
                 {"flicks", flicks.load(std::memory_order_relaxed)},
                 {"saves_clears", saves_clears.load(std::memory_order_relaxed)},
+                {"wall_touches", wall_touches.load(std::memory_order_relaxed)},
+                {"aerial_touches", aerial_touches.load(std::memory_order_relaxed)},
+                {"air_dribble_touches", air_dribble_touches.load(std::memory_order_relaxed)},
+                {"speed_flips", speed_flips.load(std::memory_order_relaxed)},
+                {"kickoff_speedflips", kickoff_speedflips.load(std::memory_order_relaxed)},
+                {"kickoff_avg_first_touch_s", kickoff_first_touch_count.load() > 0 ? std::round(kickoff_first_touch_time_sum.load() / (double)kickoff_first_touch_count.load() * 1000.0) / 1000.0 : 0.0},
+                {"flip_resets", flip_resets.load(std::memory_order_relaxed)},
             }},
             {"persistent_counters", true},
             {"games", games_obj},
