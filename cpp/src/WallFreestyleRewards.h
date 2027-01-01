@@ -19,6 +19,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <iostream>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -113,6 +115,18 @@ struct WallFreestyleConfig {
     // Stage B weights
     float w_air_dribble_chain = 3.0f;     // Per touch in chain, scaled by min(chain, 8)
     float w_ball_to_net_air = 1.8f;       // Controlled air touch moving ball toward net
+    float w_no_bounce_dribble_goal = 12.0f; // Per chain touch (3..6), once per episode, scaled by placement
+
+    // Rolling curriculum gates
+    int64_t rolling_window_steps = 40000000;
+    int64_t rolling_min_observed_steps = 20000000;
+    int64_t curriculum_check_interval = 10000000;
+    double gate_a_air_touches = 1.8;
+    double gate_a_chain = 1.4;
+    double gate_b_no_bounce_rate = 0.20;
+    double gate_b_chain = 3.0;
+    int gate_b_required_checks = 3;
+    int64_t gate_b_required_span = 20000000;
 
     // Shot quality & goal weights
     float w_goal_base = 25.0f;
@@ -141,6 +155,25 @@ struct WallFreestyleConfig {
     float max_touch_reward_per_ep = 55.0f;
     int max_paid_resets_per_ep = 4;
 };
+
+// A scoring episode counts as a clean air-dribble goal only if the final touch
+// belonged to an air chain of at least 3 touches, the ball never bounced after
+// becoming airborne, and the goal followed that touch within 3.5 s.
+inline bool IsNoBounceDribbleGoal(bool scored, bool bounced, int finalAirChain, float secondsSinceFinalTouch) {
+    return scored && !bounced && finalAirChain >= 3 && secondsSinceFinalTouch >= 0.0f && secondsSinceFinalTouch <= 3.5f;
+}
+
+inline float CrossingPlacement(float x, float z) {
+    float xFrac = std::clamp(std::fabs(x) / 820.0f, 0.0f, 1.0f);
+    float zFrac = std::clamp((z - 110.0f) / 470.0f, 0.0f, 1.0f);
+    return std::clamp(0.50f * xFrac + 0.45f * zFrac + 0.25f * (xFrac * zFrac), 0.0f, 1.0f);
+}
+
+inline float NoBounceDribbleGoalBonus(const WallFreestyleConfig& cfg, int stage, bool qualifies, bool weakRoller, int chain, float placement) {
+    if (stage < 1 || !qualifies || weakRoller || chain < 3) return 0.0f;
+    int capped = std::min(chain, 6);
+    return cfg.w_no_bounce_dribble_goal * (float)capped * (0.5f + 0.5f * std::clamp(placement, 0.0f, 1.0f));
+}
 
 // ---- Thread-safe Stats Tracker for Wall Freestyle ----
 struct WallFreestyleStats {
@@ -280,6 +313,107 @@ struct WallFreestyleStats {
     double prev_snap_time = 0.0;
     int64_t stage_enter_ts = 0;
 
+    std::atomic<int64_t> no_bounce_dribble_goals{0};
+    std::atomic<int64_t> rew_no_bounce_milli{0};
+
+    struct RollSnap {
+        int64_t ts = 0, episodes = 0, air = 0, chain = 0, noBounce = 0, chainGoals = 0, resetFollowups = 0;
+    };
+    struct RollingMetrics {
+        int64_t episodes = 0, span = 0;
+        double airTouches = 0, chain = 0, noBounceRate = 0, goalChainRate = 0, resetFollowRate = 0;
+    };
+    std::mutex roll_mutex;
+    std::deque<RollSnap> roll_snaps;
+    int64_t last_check_ts = -1;
+    int bc_consecutive_checks = 0;
+    int64_t bc_first_pass_ts = -1;
+
+    RollSnap CurrentSnap(int64_t ts) const {
+        RollSnap c;
+        c.ts = ts;
+        c.episodes = total_episodes.load(std::memory_order_relaxed);
+        c.air = total_air_touches.load(std::memory_order_relaxed);
+        c.chain = total_chain_sum.load(std::memory_order_relaxed);
+        c.noBounce = no_bounce_dribble_goals.load(std::memory_order_relaxed);
+        c.chainGoals = goals_off_chains.load(std::memory_order_relaxed);
+        c.resetFollowups = total_flip_reset_followups.load(std::memory_order_relaxed);
+        return c;
+    }
+
+    // Caller holds roll_mutex. Snapshots every ~2M steps; episodes only update atomics.
+    RollingMetrics RollingLocked(int64_t ts, int64_t windowSteps = 40000000) {
+        RollSnap now = CurrentSnap(ts);
+        if (roll_snaps.empty()) {
+            RollSnap base = now;
+            // At process start the counters may already hold a few episodes; use them only if none existed.
+            if (ts == 0) { base = RollSnap{}; }
+            roll_snaps.push_back(base);
+        } else if (ts - roll_snaps.back().ts >= 2000000) {
+            roll_snaps.push_back(now);
+        }
+        // Drop snapshots older than needed, keeping one that is at or before the window start.
+        while (roll_snaps.size() >= 2 && roll_snaps[1].ts <= ts - windowSteps) {
+            roll_snaps.pop_front();
+        }
+        const RollSnap& base = roll_snaps.front();
+        RollingMetrics m;
+        m.span = ts - base.ts;
+        m.episodes = now.episodes - base.episodes;
+        if (m.episodes > 0) {
+            double e = (double)m.episodes;
+            m.airTouches = (double)(now.air - base.air) / e;
+            m.chain = (double)(now.chain - base.chain) / e;
+            m.noBounceRate = (double)(now.noBounce - base.noBounce) / e;
+            m.goalChainRate = (double)(now.chainGoals - base.chainGoals) / e;
+            m.resetFollowRate = (double)(now.resetFollowups - base.resetFollowups) / e;
+        }
+        return m;
+    }
+
+    RollingMetrics GetRolling(int64_t ts, int64_t windowSteps = 40000000) {
+        std::lock_guard<std::mutex> lock(roll_mutex);
+        return RollingLocked(ts, windowSteps);
+    }
+
+    void SaveCurriculumLocked() {
+        if (data_dir.empty()) return;
+        std::filesystem::create_directories(data_dir);
+        auto tmp = data_dir / "curriculum_state.txt.tmp";
+        {
+            std::ofstream f(tmp, std::ios::trunc);
+            if (!f.is_open()) return;
+            f << curriculum_stage.load(std::memory_order_relaxed) << " " << stage_enter_ts << "\n";
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, data_dir / "curriculum_state.txt", ec);
+    }
+
+    bool LoadCurriculum(int64_t currentTs) {
+        std::lock_guard<std::mutex> lock(roll_mutex);
+        if (data_dir.empty()) return false;
+        std::ifstream f(data_dir / "curriculum_state.txt");
+        int st = 0;
+        int64_t entered = 0;
+        if (!(f >> st >> entered)) return false;
+        if (st < 0 || st > 3 || entered < 0) return false;
+        curriculum_stage.store(st, std::memory_order_relaxed);
+        stage_enter_ts = std::min(entered, currentTs);
+        return true;
+    }
+
+    void EnterStageLocked(int next, int64_t ts) {
+        curriculum_stage.store(next, std::memory_order_relaxed);
+        stage_enter_ts = ts;
+        roll_snaps.clear();
+        roll_snaps.push_back(CurrentSnap(ts));
+        last_check_ts = ts;
+        bc_consecutive_checks = 0;
+        bc_first_pass_ts = -1;
+        std::cout << "[Curriculum] Advanced to stage " << StageName(next) << " at " << ts << " timesteps" << std::endl;
+        SaveCurriculumLocked();
+    }
+
     static void UpdateMax(std::atomic<int64_t>& target, int64_t val) {
         int64_t cur = target.load(std::memory_order_relaxed);
         while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
@@ -296,29 +430,44 @@ struct WallFreestyleStats {
 
     void MaybeAdvanceStage(const WallFreestyleConfig& cfg, int64_t ts) {
         if (!cfg.auto_advance) return;
+        std::lock_guard<std::mutex> lock(roll_mutex);
         int cur = curriculum_stage.load(std::memory_order_relaxed);
-        int64_t eps = total_episodes.load(std::memory_order_relaxed);
-        if (eps < 500) return;
+        if (cur > 2) return;
+        // Cheap early exit between checks, while still recording snapshots.
+        if (!roll_snaps.empty() && ts - roll_snaps.back().ts < 2000000 &&
+            last_check_ts >= 0 && ts - last_check_ts < cfg.curriculum_check_interval) return;
+        RollingMetrics m = RollingLocked(ts, cfg.rolling_window_steps);
+        if (last_check_ts < 0) {
+            last_check_ts = ts;
+            return;
+        }
+        if (ts - last_check_ts < cfg.curriculum_check_interval) return;
+        last_check_ts = ts;
 
-        double avgAirTouches = (double)total_air_touches.load(std::memory_order_relaxed) / (double)eps;
-        double avgChain = (double)total_chain_sum.load(std::memory_order_relaxed) / (double)eps;
-        double goalChainRate = (double)goals_off_chains.load(std::memory_order_relaxed) / (double)eps;
+        bool enoughData = m.episodes >= 500 && m.span >= cfg.rolling_min_observed_steps;
 
-        if (cur == 0 && ts >= cfg.min_steps_stage_a && avgAirTouches >= 1.8 && avgChain >= 1.4) {
-            if (curriculum_stage.compare_exchange_strong(cur, 1)) {
-                stage_enter_ts = ts;
+        if (cur == 0) {
+            if (enoughData && ts >= cfg.min_steps_stage_a &&
+                m.airTouches >= cfg.gate_a_air_touches && m.chain >= cfg.gate_a_chain) {
+                EnterStageLocked(1, ts);
             }
-        } else if (cur == 1 && (ts - stage_enter_ts) >= cfg.min_steps_stage_b
-                   && ((avgChain >= 2.5 && goalChainRate >= 0.03) || (avgChain >= 2.8))) {
-            if (curriculum_stage.compare_exchange_strong(cur, 2)) {
-                stage_enter_ts = ts;
+        } else if (cur == 1) {
+            bool pass = enoughData && m.noBounceRate >= cfg.gate_b_no_bounce_rate && m.chain >= cfg.gate_b_chain;
+            if (pass) {
+                if (bc_consecutive_checks == 0) bc_first_pass_ts = ts;
+                bc_consecutive_checks++;
+            } else {
+                bc_consecutive_checks = 0;
+                bc_first_pass_ts = -1;
             }
-        } else if (cur == 2 && (ts - stage_enter_ts) >= cfg.min_steps_stage_c) {
-            double resetFollowRate = (double)total_flip_reset_followups.load(std::memory_order_relaxed) / (double)eps;
-            if (resetFollowRate >= 0.08 && goalChainRate >= 0.06) {
-                if (curriculum_stage.compare_exchange_strong(cur, 3)) {
-                    stage_enter_ts = ts;
-                }
+            if (bc_consecutive_checks >= cfg.gate_b_required_checks &&
+                (ts - bc_first_pass_ts) >= cfg.gate_b_required_span &&
+                (ts - stage_enter_ts) >= cfg.min_steps_stage_b) {
+                EnterStageLocked(2, ts);
+            }
+        } else if (cur == 2 && enoughData && (ts - stage_enter_ts) >= cfg.min_steps_stage_c) {
+            if (m.resetFollowRate >= 0.08 && m.goalChainRate >= 0.06) {
+                EnterStageLocked(3, ts);
             }
         }
     }
@@ -355,6 +504,16 @@ struct WallFreestyleStats {
         char timeBuf[64];
         std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&nowT));
 
+        RollingMetrics roll;
+        int rollChecks = 0;
+        int64_t rollStageSteps = 0;
+        {
+            std::lock_guard<std::mutex> rl(roll_mutex);
+            roll = RollingLocked(ts, 40000000);
+            rollChecks = bc_consecutive_checks;
+            rollStageSteps = ts - stage_enter_ts;
+            SaveCurriculumLocked();
+        }
         std::ostringstream js;
         js << std::fixed << std::setprecision(4);
         js << "{"
@@ -391,6 +550,13 @@ struct WallFreestyleStats {
            << "\"best_pogo_chain\":" << best_pogo_chain.load(std::memory_order_relaxed) << ","
            << "\"musty_air_per_m\":" << ((double)musty_air.load(std::memory_order_relaxed) / mSteps) << ","
            << "\"musty_ground_per_m\":" << ((double)musty_ground.load(std::memory_order_relaxed) / mSteps) << ","
+           << "\"no_bounce_dribble_goal_rate\":" << std::setprecision(4) << roll.noBounceRate << ","
+           << "\"rolling_air_touches_per_ep\":" << std::setprecision(4) << roll.airTouches << ","
+           << "\"rolling_avg_air_dribble_chain\":" << roll.chain << ","
+           << "\"rolling_episodes\":" << roll.episodes << ","
+           << "\"rolling_span_steps\":" << roll.span << ","
+           << "\"stage_b_consecutive_checks\":" << rollChecks << ","
+           << "\"stage_steps\":" << rollStageSteps << ","
            << "\"latest_checkpoint\":\"" << latestCkpt << "\","
            << "\"reward_terms\":{"
                << "\"air_touch\":" << std::setprecision(3) << (((double)rew_air_touch_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
@@ -401,6 +567,7 @@ struct WallFreestyleStats {
                << "\"goal\":" << (((double)rew_goal_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
                << "\"flip_reset\":" << (((double)rew_flip_reset_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
                << "\"musty\":" << (((double)rew_musty_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"no_bounce_dribble_goal\":" << (((double)rew_no_bounce_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
                << "\"penalties\":" << (((double)rew_penalties_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps)
            << "}"
            << "}";
@@ -442,6 +609,11 @@ public:
     bool prevOnWall = false;
     bool prevIsFlipping = false;
     Vec prevBallVel{0, 0, 0};
+    Vec prevBallPos{0, 0, 0};
+    bool cleanDribbleGoal = false;
+    bool noBounceBonusPaid = false;
+    float ep_r_no_bounce = 0.0f;
+    bool prevTouchWasWeak = false;
     Vec prevCarFwd{0, 1, 0};
     Vec prevCarUp{0, 0, 1};
     float prevBoost = 100.0f;
@@ -487,6 +659,8 @@ public:
         stats->total_episodes.fetch_add(1, std::memory_order_relaxed);
         stats->total_air_touches.fetch_add(epAirTouches, std::memory_order_relaxed);
         stats->total_chain_sum.fetch_add(bestChainEp, std::memory_order_relaxed);
+        if (cleanDribbleGoal) stats->no_bounce_dribble_goals.fetch_add(1, std::memory_order_relaxed);
+        stats->rew_no_bounce_milli.fetch_add((int64_t)(ep_r_no_bounce * 1000.0f), std::memory_order_relaxed);
         WallFreestyleStats::UpdateMax(stats->max_air_dribble_chain, bestChainEp);
         stats->ep_len_ms_sum.fetch_add((int64_t)(elapsed * 1000.0f), std::memory_order_relaxed);
         stats->rew_air_touch_milli.fetch_add((int64_t)(ep_r_air_touch * 1000.0f), std::memory_order_relaxed);
@@ -540,6 +714,11 @@ public:
         ep_r_shot = ep_r_goal = ep_r_reset = ep_r_musty = ep_r_pen = 0.0f;
 
         prevBallVel = initialState.ball.vel;
+        prevBallPos = initialState.ball.pos;
+        cleanDribbleGoal = false;
+        noBounceBonusPaid = false;
+        ep_r_no_bounce = 0.0f;
+        prevTouchWasWeak = false;
         if (!initialState.players.empty()) {
             const auto& car = initialState.players[0];
             prevHasFlip = HasFlipNow(car);
@@ -871,11 +1050,19 @@ public:
                 }
             }
 
+            prevTouchWasWeak = (bSpeed < 650.0f) || (bPos.z < 135.0f && std::fabs(bVel.z) < 90.0f);
             lastTouchStep = stepCount;
         }
 
         // ---- 3. Ball Hit Ground Penalty ----
         if (ballWasAirborne && bPos.z <= 112.0f && !state.goalScored) {
+            ballTouchedGroundSinceAir = true;
+        }
+        // A bounce can reverse vertical velocity between two decision steps without
+        // either sample being near the floor.
+        if (ballWasAirborne && !car.ballTouchedStep && !state.goalScored &&
+            prevBallVel.z < -150.0f && bVel.z > 100.0f &&
+            std::min(prevBallPos.z, bPos.z) < 190.0f) {
             ballTouchedGroundSinceAir = true;
         }
         if (ballWasAirborne && bPos.z <= 112.0f && !groundPenaltyPaid && !state.goalScored) {
@@ -911,6 +1098,25 @@ public:
                 } else if (bestChainEp >= 2 && !goalPred.isWeakRoller) {
                     gRew += cfg.w_goal_mechanic_dribble;
                     isMechGoal = true;
+                }
+
+                // Actual goal-line crossing, interpolated between the previous and current positions.
+                float crossX = bPos.x, crossZ = bPos.z;
+                if (prevBallPos.y < 5120.0f && bPos.y >= 5120.0f && bPos.y > prevBallPos.y) {
+                    float f = (5120.0f - prevBallPos.y) / (bPos.y - prevBallPos.y);
+                    crossX = prevBallPos.x + f * (bPos.x - prevBallPos.x);
+                    crossZ = prevBallPos.z + f * (bPos.z - prevBallPos.z);
+                }
+                float sinceFinal = (lastTouchStep >= 0) ? (float)(stepCount - lastTouchStep) * dt : -1.0f;
+                bool clean = IsNoBounceDribbleGoal(true, ballTouchedGroundSinceAir, curChainLen, sinceFinal);
+                if (clean) cleanDribbleGoal = true;
+                if (!noBounceBonusPaid) {
+                    float nb = NoBounceDribbleGoalBonus(cfg, stage, clean, prevTouchWasWeak, curChainLen, CrossingPlacement(crossX, crossZ));
+                    if (nb > 0.0f) {
+                        noBounceBonusPaid = true;
+                        ep_r_no_bounce += nb;
+                        gRew += nb;
+                    }
                 }
 
                 rGoal += gRew;
@@ -957,6 +1163,7 @@ public:
         prevOnWall = onWall;
         prevIsFlipping = car.isFlipping;
         prevBallVel = bVel;
+        prevBallPos = bPos;
         prevCarFwd = car.rotMat.forward;
         prevCarUp = car.rotMat.up;
         prevBoost = car.boost;

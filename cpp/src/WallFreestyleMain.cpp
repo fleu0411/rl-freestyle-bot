@@ -143,6 +143,7 @@ int main(int argc, char* argv[]) {
     int64_t minibatchOverride = -1;
     int64_t saveEveryOverride = -1;
     int startStage = 0;
+    bool stageOverridden = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -162,7 +163,7 @@ int main(int argc, char* argv[]) {
         else if (a == "--minibatch-size") minibatchOverride = std::stoll(nextVal());
         else if (a == "--save-every") saveEveryOverride = std::stoll(nextVal());
         else if (a == "--ts-limit") g_tsLimitOverride = std::stoll(nextVal());
-        else if (a == "--stage") startStage = std::stoi(nextVal());
+        else if (a == "--stage") { startStage = std::stoi(nextVal()); stageOverridden = true; }
     }
 
     if (std::filesystem::exists(configPath)) {
@@ -261,6 +262,11 @@ int main(int argc, char* argv[]) {
     g_startTs = (int64_t)learner->totalTimesteps;
     g_lastReportedIter.store(learner->totalIterations, std::memory_order_relaxed);
     g_stats.stage_enter_ts = g_startTs;
+    g_stats.total_timesteps.store(g_startTs, std::memory_order_relaxed);
+    if (!stageOverridden && g_stats.LoadCurriculum(g_startTs)) {
+        std::cout << "[Curriculum] Restored stage " << WallFreestyleStats::StageName(g_stats.curriculum_stage.load())
+                  << " (entered at " << g_stats.stage_enter_ts << " timesteps)\n";
+    }
 
     learner->Start();
     delete learner;
