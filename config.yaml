@@ -131,7 +131,7 @@ rewards:
   # Economy, Physical & Defense
   boost_economy: 1.0              # Boost pickup + small reserve minus waste
   demo_attack: 6.0                # Victim-gated demos & near-play attacking bumps
-  shadow_defense: 3.0             # Potential-based shadow lane under defensive threat (freezes when clear)
+  shadow_defense: 16.0            # Full-field potential shaping: get between ball and own net during counters
   recover_1v1: 1.5                # Wheels-down recovery facing play after airborne ball interaction
 
   # Contact-Gated Aerial & Freestyle Mechanics

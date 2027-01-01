@@ -155,6 +155,31 @@ inline bool IsBallOnTarget(const Vec& p, const Vec& v, Team attackingTeam) {
     return false;
 }
 
+// Potential for recovering to the goal side of a ball that is moving toward our net.
+// Active anywhere on the field, so recovery starts before a counter enters our half.
+// Non-positive exposure: creating an attack never gives the opposing defender a bonus.
+inline float ComputeDefensiveRecoveryPotential(const RLGC::Player& car, const RLGC::GameState& state) {
+    if (state.goalScored) return 0.0f;
+    const float dir = (car.team == Team::BLUE) ? 1.0f : -1.0f;
+    const float incoming = -state.ball.vel.y * dir;
+    const float threat = std::clamp((incoming - 150.0f) / 850.0f, 0.0f, 1.0f);
+    if (threat <= 0.0f) return 0.0f;
+    if (car.isDemoed) return -threat;
+
+    const Vec own = OwnGoalPos(car);
+    const Vec b{state.ball.pos.x, state.ball.pos.y, 0.0f};
+    const Vec g{own.x, own.y, 0.0f};
+    const Vec c{car.pos.x, car.pos.y, 0.0f};
+    const float len = SafeNorm2D(g - b);
+    const Vec toward_own = (len > 1.0f) ? SafeUnit(g - b) : Vec{0.0f, -dir, 0.0f};
+    const float near = std::min(150.0f, len * 0.30f);
+    const float far = std::min(1100.0f, len * 0.85f);
+    const float along = std::clamp((c - b).Dot(toward_own), near, far);
+    const Vec target = b + toward_own * along;
+    const float excess = std::max(0.0f, SafeNorm2D(c - target) - 150.0f);
+    return -threat * (excess / (1400.0f + excess));
+}
+
 struct CoconutRewardStepOutput {
     std::vector<float> total;
     std::vector<std::array<float, kNumCoconutTerms>> weighted_terms;
@@ -272,7 +297,7 @@ public:
         w[(int)CoconutTerm::RoofDribble]       = cfg.GetWeight("roof_dribble", 4.0f);
         w[(int)CoconutTerm::BoostEconomy]      = cfg.GetWeight("boost_economy", 1.0f);
         w[(int)CoconutTerm::DemoAttack]        = cfg.GetWeight("demo_attack", 6.0f);
-        w[(int)CoconutTerm::ShadowDefense]     = cfg.GetWeight("shadow_defense", 3.0f);
+        w[(int)CoconutTerm::ShadowDefense]     = cfg.GetWeight("shadow_defense", 16.0f);
         w[(int)CoconutTerm::Recover1v1]        = cfg.GetWeight("recover_1v1", 1.5f);
         w[(int)CoconutTerm::AerialTouch]       = cfg.GetWeight("aerial_touch", 4.0f);
         w[(int)CoconutTerm::AirDribble]        = cfg.GetWeight("air_dribble", 3.5f);
@@ -320,6 +345,8 @@ public:
             s.prev_z = p.pos.z;
             s.prev_pos = p.pos;
             s.air_steps = surface ? 0 : 2;
+            s.shadow_gate_on = true;
+            s.prev_shadow_phi = ComputeDefensiveRecoveryPotential(p, initialState);
             if (on_wall) {
                 s.last_wall_z = p.pos.z;
                 if (std::fabs(p.rotMat.up.x) >= std::fabs(p.rotMat.up.y)) {
@@ -547,33 +574,21 @@ public:
                 }
                 wt[(int)CoconutTerm::DemoAttack] = demo_val * w[(int)CoconutTerm::DemoAttack];
 
-                // 10. Potential-based shadow defense (non-farmable; freezes when gate off)
-                bool in_own_half = (car.team == Team::BLUE) ? (bpos.y < 200.0f) : (bpos.y > -200.0f);
-                float threat_spd = bvel.Dot(to_own);
-                bool shadow_active = in_own_half && (threat_spd > 250.0f) && (opp_dist_ball < dist_ball + 200.0f);
-                if (shadow_active) {
-                    Vec b_to_own = SafeUnit(def_goal - bpos);
-                    Vec b_to_car = SafeUnit(pos - bpos);
-                    float line_align = std::clamp(b_to_own.Dot(b_to_car), 0.0f, 1.0f);
-                    float dist_own = SafeNorm2D(pos - def_goal);
-                    // Penalize parking right on goal line (<650 uu) or way too far (>3200 uu)
-                    float band = 0.0f;
-                    if (dist_own >= 650.0f && dist_own <= 3000.0f) {
-                        band = 1.0f;
-                    } else if (dist_own < 650.0f) {
-                        band = std::clamp(dist_own / 650.0f, 0.0f, 1.0f) * 0.4f;
-                    } else {
-                        band = std::clamp(1.0f - (dist_own - 3000.0f) / 1500.0f, 0.0f, 1.0f);
+                // 10. Full-field defensive recovery. Zero while the ball moves toward the opponent,
+                // continuous across threat transitions; differences telescope over cycles.
+                {
+                    // Do not refund outstanding defensive exposure when a goal or episode ends.
+                    if (isFinal || state.goalScored) {
+                        wt[(int)CoconutTerm::ShadowDefense] = 0.0f;
+                    } else if (s.shadow_gate_on) {
+                        const float phi = ComputeDefensiveRecoveryPotential(car, state);
+                        wt[(int)CoconutTerm::ShadowDefense] =
+                            (phi - s.prev_shadow_phi) * w[(int)CoconutTerm::ShadowDefense];
                     }
-                    float phi = line_align * band;
-                    if (s.shadow_gate_on) {
-                        float dphi = gamma * phi - s.prev_shadow_phi;
-                        wt[(int)CoconutTerm::ShadowDefense] = dphi * w[(int)CoconutTerm::ShadowDefense];
-                    }
+                    const float phi = (isFinal || state.goalScored)
+                        ? s.prev_shadow_phi : ComputeDefensiveRecoveryPotential(car, state);
                     s.shadow_gate_on = true;
                     s.prev_shadow_phi = phi;
-                } else {
-                    s.shadow_gate_on = false;
                 }
 
                 // 11. 1v1 Recovery (only after airborne ball interaction, never aimless flips)

@@ -444,6 +444,79 @@ static void TestSustainedRoofDribble() {
     CHECK(retracePay == 0.0f, "Retracing a previous roof dribble does not pay again");
 }
 
+static void TestFullFieldDefensiveRecovery() {
+    KitConfig cfg;
+    cfg.LoadFromYaml("config.yaml");
+    ZeroSumSoccerRewardSystem sys(cfg);
+    const int k = (int)CoconutTerm::ShadowDefense;
+
+    for (int team = 0; team < 2; ++team) {
+        const float d = team == 0 ? 1.0f : -1.0f;
+        const Team me = team == 0 ? Team::BLUE : Team::ORANGE;
+        const Team them = team == 0 ? Team::ORANGE : Team::BLUE;
+        auto state = [&](float carY, float ballY, float ballV, bool goal = false) {
+            Player a = MakeCar(1, me, {0, d * carY, 17}, {0, 0, 0});
+            Player b = MakeCar(2, them, {1800, d * (ballY - 2500), 17}, {0, 0, 0});
+            return MakeState({0, d * ballY, 93}, {0, d * ballV, 0}, {a, b}, goal);
+        };
+        for (float ballY : {1800.0f, -1800.0f}) {
+            auto start = state(ballY + 1200, ballY, -1200);
+            auto back = state(ballY - 500, ballY, -1200);
+            sys.Reset(start);
+            auto retreat = sys.ComputeDetailed(back, false);
+            CHECK(retreat.weighted_terms[0][k] > 0.5f, "Returning behind an incoming ball pays in either half and team");
+            CHECK(std::fabs(retreat.total[0] + retreat.total[1]) < 1e-3f, "Defensive recovery is zero-sum");
+            auto leave = sys.ComputeDetailed(start, false);
+            CHECK(leave.weighted_terms[0][k] < -0.5f, "Moving past an incoming ball reverses defensive recovery reward");
+
+            sys.Reset(start);
+            auto attack = sys.ComputeDetailed(back, false);
+            auto end = sys.ComputeDetailed(state(ballY - 500, ballY, -1200, true), true);
+            const float discounted = attack.weighted_terms[0][k] + cfg.gae_gamma * end.weighted_terms[0][k];
+            const float initial = ComputeDefensiveRecoveryPotential(start.players[0], start);
+            CHECK(end.weighted_terms[0][k] == 0.0f, "End of episode does not refund defensive exposure");
+            CHECK(std::fabs(discounted - (ComputeDefensiveRecoveryPotential(back.players[0], back) - initial)
+                  * cfg.GetWeight("shadow_defense", 16.0f)) < 1e-3f,
+                  "Defensive potential reflects the change in exposure");
+
+            sys.Reset(state(ballY - 500, ballY, 0));
+            auto onset = sys.ComputeDetailed(start, false);
+            CHECK(onset.weighted_terms[0][k] < 0.0f, "A new counter with the defender out of position is negative");
+            sys.Reset(state(ballY - 500, ballY, 0));
+            auto covered = sys.ComputeDetailed(back, false);
+            CHECK(covered.weighted_terms[0][k] == 0.0f, "Creating an attack gives a covered defender no bonus");
+        }
+
+        sys.Reset(state(2800, 1800, 1200));
+        auto follow = sys.ComputeDetailed(state(1000, 1800, 1200), false);
+        CHECK(follow.weighted_terms[0][k] == 0.0f, "No defensive shaping while the ball moves toward opponent net");
+
+        sys.Reset(state(1300, 1800, -1200));
+        auto demo = state(1300, 1800, -1200);
+        demo.players[0].isDemoed = true;
+        CHECK(ComputeDefensiveRecoveryPotential(demo.players[0], demo) < -0.99f,
+              "Demolished car has no defensive position");
+        auto parked = state(-4900, 1800, -1200);
+        auto covering = state(1300, 1800, -1200);
+        CHECK(ComputeDefensiveRecoveryPotential(parked.players[0], parked)
+              < ComputeDefensiveRecoveryPotential(covering.players[0], covering),
+              "Covering the incoming ball is better than parking in own net");
+
+        // Cycling through threat onset and recovery repeatedly must remain bounded.
+        auto a = state(2800, 1800, 1200);
+        auto b = state(1300, 1800, -1200);
+        sys.Reset(a);
+        float cycle = 0.0f, discount = 1.0f;
+        for (int i = 0; i < 40; ++i) {
+            auto r = sys.ComputeDetailed((i % 2 == 0) ? b : a, false);
+            cycle += discount * r.weighted_terms[0][k];
+        }
+        auto end = sys.ComputeDetailed(a, true);
+        cycle += discount * end.weighted_terms[0][k];
+        CHECK(std::fabs(cycle) < 1e-3f, "Repeated defensive threat cycles cannot farm reward");
+    }
+}
+
 int main() {
     TestZeroSumAndGoalPotential();
     TestPlainFlipGetsZeroReward();
@@ -451,6 +524,7 @@ int main() {
     TestFlipResetGatedOnlyPaysWhenUsedOnBall();
     TestFlickPressureFlickWallPopAndShadow();
     TestShotsAndDefensiveClears();
+    TestFullFieldDefensiveRecovery();
     TestKickoffRewards();
     TestSustainedRoofDribble();
     std::cout << "Coconut tests finished: " << g_pass << " passed, " << g_fail << " failed.\n";
