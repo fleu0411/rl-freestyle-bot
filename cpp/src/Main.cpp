@@ -22,6 +22,7 @@ namespace GGL { class PPOLearner { public: void SetLearningRates(float policyLR,
 #include "Config.h"
 #include "CurriculumStateSetter.h"
 #include "StatsTracker.h"
+#include "ExternalOpponent.h"
 #include "TimeoutCondition.h"
 
 using namespace GGL;
@@ -82,7 +83,7 @@ EnvCreateResult EnvCreateFunc(int index) {
 
     EnvCreateResult result = {};
     result.arena = arena;
-    result.actionParser = new DefaultAction();
+    result.actionParser = new Freestyle::ExternalActionParser();
     result.obsBuilder = new DefaultObs();
     result.stateSetter = new FreestyleCurriculumSetter(g_cfg, &g_stats, metaPtr, g_forcedStage, seed);
     result.terminalConditions = {
@@ -341,6 +342,13 @@ int main(int argc, char* argv[]) {
         std::cout << "[FreestyleTrainer] --no-resume set; use a fresh --checkpoints path to avoid loading existing checkpoints.\n";
     }
 
+    {
+        // Frozen original Nexto opponent: FROZEN_NEXTO_MODEL=<nexto-model.pt>, FROZEN_NEXTO_CHANCE=0.18
+        const char* nx = std::getenv("FROZEN_NEXTO_MODEL");
+        const char* nc = std::getenv("FROZEN_NEXTO_CHANCE");
+        Freestyle::InstallExternalOpponentHooks();
+        if (nx && *nx) Freestyle::LoadExternalNexto(nx, nc ? std::stof(nc) : 0.18f);
+    }
     auto* learner = new Learner(EnvCreateFunc, lcfg, StepCallback);
     g_stats.cumulative_timesteps.store((int64_t)learner->totalTimesteps, std::memory_order_relaxed);
     g_lastReportedIter.store(learner->totalIterations, std::memory_order_relaxed);

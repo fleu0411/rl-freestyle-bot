@@ -159,8 +159,12 @@ static void TestFlipResetGatedOnlyPaysWhenUsedOnBall() {
     Player bUse = bObtain;
     bUse.isFlipping = true; bUse.hasFlipped = true; bUse.ballTouchedStep = true;
     auto outUse = sys.ComputeDetailed(MakeState({0, 100, 920}, {0, 1800, 300}, {bUse, o0}), false);
-    CHECK(outUse.weighted_terms[0][(int)CoconutTerm::FlipResetGated] > 0.0f,
-          "Flip reset used on ball toward opponent goal pays positive reward");
+    if (cfg.GetWeight("flip_reset_gated", 14.0f) > 0.0f)
+        CHECK(outUse.weighted_terms[0][(int)CoconutTerm::FlipResetGated] > 0.0f,
+              "Flip reset used on ball toward opponent goal pays positive reward");
+    else
+        CHECK(outUse.weighted_terms[0][(int)CoconutTerm::FlipResetGated] == 0.0f,
+              "Flip reset pays 0 while flip_reset_gated weight is 0");
 }
 
 static void TestFlickPressureFlickWallPopAndShadow() {
@@ -188,7 +192,10 @@ static void TestFlickPressureFlickWallPopAndShadow() {
     bw.ballTouchedStep = true;
     sysW.Reset(MakeState({3950, 0, 300}, {0, 400, 100}, {bw, o}));
     auto rPop = sysW.ComputeDetailed(MakeState({3920, 30, 340}, {-900, 400, 800}, {bw, o}), false);
-    CHECK(rPop.weighted_terms[0][(int)CoconutTerm::WallPopSetup] > 0.0f, "Wall pop touch sending ball up & infield pays");
+    if (cfg.GetWeight("wall_pop_setup", 3.0f) > 0.0f)
+        CHECK(rPop.weighted_terms[0][(int)CoconutTerm::WallPopSetup] > 0.0f, "Wall pop touch sending ball up & infield pays");
+    else
+        CHECK(rPop.weighted_terms[0][(int)CoconutTerm::WallPopSetup] == 0.0f, "Wall pop pays 0 while wall_pop_setup weight is 0");
 
     // Reward share alarm test: verify StatsTracker computes shares cleanly
     StatsTracker st;
@@ -527,9 +534,9 @@ static void TestRoofFlickSpeedAndBoostChanges() {
     const int stb = (int)CoconutTerm::SpeedTowardBall;
     const int boost = (int)CoconutTerm::BoostEconomy;
 
-    CHECK(std::fabs(cfg.GetWeight("roof_dribble", 0.0f) - 14.0f) < 1e-4f, "roof_dribble weight is 14");
+    CHECK(std::fabs(cfg.GetWeight("roof_dribble", 0.0f) - 11.0f) < 1e-4f, "roof_dribble weight is 11");
     CHECK(std::fabs(cfg.GetWeight("possession_carry", 0.0f) - 0.45f) < 1e-4f, "possession_carry weight is 0.45");
-    CHECK(std::fabs(cfg.GetWeight("flick", 0.0f) - 12.0f) < 1e-4f, "flick weight is 12");
+    CHECK(std::fabs(cfg.GetWeight("flick", 0.0f) - 10.0f) < 1e-4f, "flick weight is 10");
 
     // Longer roof carry pays more per step than the start of the carry.
     {

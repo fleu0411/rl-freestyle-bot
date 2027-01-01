@@ -40,13 +40,17 @@ public:
             return ScenarioKind::Kickoff;
 
         const auto& p = cfg.curriculum.stages[std::clamp(outStage - 1, 0, 3)];
-        float weights[6] = {
+        float weights[10] = {
             std::max(0.0f, p.kickoff),
             std::max(0.0f, p.ground_dribble_recovery),
             std::max(0.0f, p.wall_roll_setup),
             std::max(0.0f, p.wall_under_ball),
             std::max(0.0f, p.air_dribble_setup),
             std::max(0.0f, p.high_aerial_reset),
+            std::max(0.0f, p.defend_roll_to_net),
+            std::max(0.0f, p.opponent_dribble),
+            std::max(0.0f, p.fifty_fifty),
+            std::max(0.0f, p.loose_midfield),
         };
         float total = 0.0f;
         for (float w : weights) total += w;
@@ -54,7 +58,7 @@ public:
 
         float r = RandUniform(0.0f, total);
         float acc = 0.0f;
-        for (int i = 0; i < 6; ++i) {
+        for (int i = 0; i < 10; ++i) {
             acc += weights[i];
             if (r <= acc) return (ScenarioKind)i;
         }
@@ -290,6 +294,79 @@ public:
             Vec up = inverted ? Vec(0, 0, -1) : Vec(0, 0, 1);
             SetCarBasis(attacker, cpos, cvel, fwd, up, 100.0f);
             PlaceDefenders(cars, attacker, attack_sign, Rand01() < 0.8f);
+        } else if (scenario == ScenarioKind::DefendRollToNet) {
+            // Ball rolling toward the chosen car's own net while that car is out of position
+            // (upfield of the ball, or wide and ahead of it). Opponent trails the ball.
+            float bx = RandUniform(-2200.0f, 2200.0f);
+            float by = -attack_sign * RandUniform(-600.0f, 2600.0f);
+            Vec bpos(bx, by, 93.15f);
+            Vec bvel(RandUniform(-250.0f, 250.0f), -attack_sign * RandUniform(700.0f, 1800.0f), 0);
+            SetBall(arena, bpos, bvel);
+            bool wide = Rand01() < 0.5f;
+            float cx = wide ? std::clamp(bx + side * RandUniform(1200.0f, 2400.0f), -3800.0f, 3800.0f) : bx + RandUniform(-700.0f, 700.0f);
+            float cy = wide ? by + attack_sign * RandUniform(-200.0f, 900.0f) : by + attack_sign * RandUniform(500.0f, 1800.0f);
+            cy = std::clamp(cy, -4900.0f, 4900.0f);
+            Vec cpos(cx, cy, 17.0f);
+            Vec goalSide(0, -attack_sign, 0);
+            Vec fwd = (Rand01() < 0.5f) ? goalSide : SafeDir2(bpos - cpos);
+            SetCarPose(attacker, cpos, fwd * RandUniform(0.0f, 900.0f), 0.0f, std::atan2(fwd.y, fwd.x), 0.0f, RandUniform(20.0f, 80.0f));
+            for (Car* car : cars) {
+                if (car == attacker) continue;
+                Vec opos(bx + RandUniform(-300.0f, 300.0f), std::clamp(by + attack_sign * RandUniform(600.0f, 1600.0f), -4900.0f, 4900.0f), 17.0f);
+                Vec of = SafeDir2(bpos - opos);
+                SetCarPose(car, opos, of * RandUniform(600.0f, 1300.0f), 0.0f, std::atan2(of.y, of.x), 0.0f, RandUniform(20.0f, 80.0f));
+            }
+        } else if (scenario == ScenarioKind::OpponentDribble) {
+            // Opponent carries the ball on its roof toward the chosen car's net; the car defends goal-side.
+            float bx = RandUniform(-1800.0f, 1800.0f);
+            float by = -attack_sign * RandUniform(-1800.0f, 1500.0f);
+            float spd = RandUniform(700.0f, 1300.0f);
+            Vec bvel(RandUniform(-120.0f, 120.0f), -attack_sign * spd, 0);
+            SetBall(arena, Vec(bx, by, 190.0f), bvel);
+            for (Car* car : cars) {
+                if (car == attacker) continue;
+                Vec opos(bx - bvel.x * 0.05f, by + attack_sign * RandUniform(40.0f, 110.0f), 17.0f);
+                SetCarPose(car, opos, Vec(bvel.x, bvel.y, 0), 0.0f, (attack_sign > 0.0f) ? (-PI * 0.5f) : (PI * 0.5f), 0.0f, RandUniform(20.0f, 70.0f));
+            }
+            float cy = std::clamp(by - attack_sign * RandUniform(1400.0f, 3000.0f), -5000.0f, 5000.0f);
+            float cx = bx * 0.5f + RandUniform(-900.0f, 900.0f);
+            Vec cpos(cx, cy, 17.0f);
+            Vec fwd = SafeDir2(Vec(bx, by, 0) - cpos);
+            bool retreating = Rand01() < 0.4f;
+            if (retreating) fwd = Vec(0, -attack_sign, 0);
+            SetCarPose(attacker, cpos, fwd * RandUniform(300.0f, 1100.0f), 0.0f, std::atan2(fwd.y, fwd.x), 0.0f, RandUniform(20.0f, 80.0f));
+        } else if (scenario == ScenarioKind::FiftyFifty) {
+            // Loose ball, both cars racing for it from opposite sides.
+            float bx = RandUniform(-2000.0f, 2000.0f);
+            float by = RandUniform(-1200.0f, 1200.0f);
+            SetBall(arena, Vec(bx, by, RandUniform(93.15f, 160.0f)), Vec(RandUniform(-300.0f, 300.0f), RandUniform(-300.0f, 300.0f), 0));
+            float d1 = RandUniform(900.0f, 2200.0f);
+            float lat = RandUniform(-500.0f, 500.0f);
+            Vec cpos(std::clamp(bx + lat, -3800.0f, 3800.0f), std::clamp(by - attack_sign * d1, -4900.0f, 4900.0f), 17.0f);
+            Vec fwd = SafeDir2(Vec(bx, by, 0) - cpos);
+            SetCarPose(attacker, cpos, fwd * RandUniform(600.0f, 1400.0f), 0.0f, std::atan2(fwd.y, fwd.x), 0.0f, RandUniform(20.0f, 90.0f));
+            for (Car* car : cars) {
+                if (car == attacker) continue;
+                float d2 = RandUniform(900.0f, 2200.0f);
+                Vec opos(std::clamp(bx - lat, -3800.0f, 3800.0f), std::clamp(by + attack_sign * d2, -4900.0f, 4900.0f), 17.0f);
+                Vec of = SafeDir2(Vec(bx, by, 0) - opos);
+                SetCarPose(car, opos, of * RandUniform(600.0f, 1400.0f), 0.0f, std::atan2(of.y, of.x), 0.0f, RandUniform(20.0f, 90.0f));
+            }
+        } else if (scenario == ScenarioKind::LooseMidfield) {
+            // Slow loose ball in midfield, both cars some distance away.
+            float bx = RandUniform(-2500.0f, 2500.0f);
+            float by = RandUniform(-900.0f, 900.0f);
+            SetBall(arena, Vec(bx, by, 93.15f), Vec(RandUniform(-500.0f, 500.0f), RandUniform(-500.0f, 500.0f), 0));
+            auto place = [&](Car* car, float sgn) {
+                float ang = RandUniform(-1.1f, 1.1f);
+                float d = RandUniform(1500.0f, 3200.0f);
+                Vec pos(std::clamp(bx + std::sin(ang) * d * side, -3800.0f, 3800.0f), std::clamp(by - sgn * std::cos(ang) * d, -4900.0f, 4900.0f), 17.0f);
+                Vec fwd = SafeDir2(Vec(bx, by, 0) - pos);
+                if (Rand01() < 0.3f) fwd = Vec(-fwd.x, -fwd.y, 0);
+                SetCarPose(car, pos, fwd * RandUniform(0.0f, 1000.0f), 0.0f, std::atan2(fwd.y, fwd.x), 0.0f, RandUniform(10.0f, 80.0f));
+            };
+            place(attacker, attack_sign);
+            for (Car* car : cars) if (car != attacker) place(car, -attack_sign);
         }
     }
 };

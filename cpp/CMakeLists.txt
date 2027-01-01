@@ -25,9 +25,10 @@ add_subdirectory("${GIGALEARN_DIR}/GigaLearnCPP" "${CMAKE_BINARY_DIR}/GigaLearnC
 # Main C++ trainer executable
 add_executable(FreestyleTrainer
     src/Main.cpp
+    src/ExternalOpponent.cpp
 )
-target_include_directories(FreestyleTrainer PRIVATE src)
-target_link_libraries(FreestyleTrainer PRIVATE GigaLearnCPP)
+target_include_directories(FreestyleTrainer PRIVATE src "${GIGALEARN_DIR}/GigaLearnCPP/src" /root/rl-freestyle-bot/cpp/third_party/libtorch/include /root/rl-freestyle-bot/cpp/third_party/libtorch/include/torch/csrc/api/include)
+target_link_libraries(FreestyleTrainer PRIVATE GigaLearnCPP /root/rl-freestyle-bot/cpp/third_party/libtorch/lib/libtorch.so /root/rl-freestyle-bot/cpp/third_party/libtorch/lib/libtorch_cpu.so /root/rl-freestyle-bot/cpp/third_party/libtorch/lib/libc10.so)
 
 # C++ unit test suite (rewards, detectors, combos, curriculum, obs/action)
 add_executable(test_freestyle_rewards
@@ -48,5 +49,5 @@ find_package(Torch REQUIRED)
 add_executable(eval_league
     eval_league.cpp
 )
-target_include_directories(eval_league PRIVATE src "${GIGALEARN_DIR}/GigaLearnCPP/src" ${TORCH_INCLUDE_DIRS})
+target_include_directories(eval_league PRIVATE src "${GIGALEARN_DIR}/GigaLearnCPP/src" /root/rl-freestyle-bot/cpp/third_party/libtorch/include /root/rl-freestyle-bot/cpp/third_party/libtorch/include/torch/csrc/api/include)
 target_link_libraries(eval_league PRIVATE GigaLearnCPP "${TORCH_LIBRARIES}")

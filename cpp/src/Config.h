@@ -48,6 +48,11 @@ struct CurriculumStageProbs {
     float wall_under_ball = 0.0f;
     float air_dribble_setup = 0.0f;
     float high_aerial_reset = 0.0f;
+    // Ground/defense scenarios (coconut-ground)
+    float defend_roll_to_net = 0.0f;
+    float opponent_dribble = 0.0f;
+    float fifty_fifty = 0.0f;
+    float loose_midfield = 0.0f;
 };
 
 struct CurriculumConfig {
@@ -333,6 +338,10 @@ struct KitConfig {
                             else if (key == "wall_under_ball") st.wall_under_ball = p;
                             else if (key == "air_dribble_setup") st.air_dribble_setup = p;
                             else if (key == "high_aerial_reset") st.high_aerial_reset = p;
+                            else if (key == "defend_roll_to_net") st.defend_roll_to_net = p;
+                            else if (key == "opponent_dribble") st.opponent_dribble = p;
+                            else if (key == "fifty_fifty") st.fifty_fifty = p;
+                            else if (key == "loose_midfield") st.loose_midfield = p;
                         }
                     }
                 } else if (sec0 == "reward_schedule") {

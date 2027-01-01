@@ -23,7 +23,11 @@ enum class ScenarioKind : int {
     WallUnderBall = 3,
     AirDribbleSetup = 4,
     HighAerialReset = 5,
-    Count = 6
+    DefendRollToNet = 6,
+    OpponentDribble = 7,
+    FiftyFifty = 8,
+    LooseMidfield = 9,
+    Count = 10
 };
 
 inline const char* ScenarioName(ScenarioKind k) {
@@ -34,6 +38,10 @@ inline const char* ScenarioName(ScenarioKind k) {
         case ScenarioKind::WallUnderBall: return "wall_under_ball";
         case ScenarioKind::AirDribbleSetup: return "air_dribble_setup";
         case ScenarioKind::HighAerialReset: return "high_aerial_reset";
+        case ScenarioKind::DefendRollToNet: return "defend_roll_to_net";
+        case ScenarioKind::OpponentDribble: return "opponent_dribble";
+        case ScenarioKind::FiftyFifty: return "fifty_fifty";
+        case ScenarioKind::LooseMidfield: return "loose_midfield";
         default: return "kickoff";
     }
 }
@@ -99,7 +107,7 @@ struct StatsTracker {
     std::atomic<int64_t> games_goal{0};
     std::atomic<int64_t> games_timeout{0};
     std::atomic<int64_t> games_stage[4] = {{0}, {0}, {0}, {0}};
-    std::atomic<int64_t> games_scenario[6] = {{0}, {0}, {0}, {0}, {0}, {0}};
+    std::atomic<int64_t> games_scenario[10] = {{0}, {0}, {0}, {0}, {0}, {0}};
 
     // Running averages (per reporting window)
     std::atomic<int64_t> speed_samples{0};

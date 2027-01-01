@@ -66,35 +66,51 @@ curriculum:
   stage_4_start_ts: 3000000000    # 3B+: full competitive 1v1 + freestyle
   stages:
     stage_1_ground_and_movement:
-      kickoff: 0.80
+      kickoff: 0.60
       ground_dribble_recovery: 0.15
-      wall_roll_setup: 0.05
+      wall_roll_setup: 0.03
       wall_under_ball: 0.00
       air_dribble_setup: 0.00
       high_aerial_reset: 0.00
+      defend_roll_to_net: 0.09
+      opponent_dribble: 0.08
+      fifty_fifty: 0.05
+      loose_midfield: 0.03
     stage_2_aerials_and_walls:
-      kickoff: 0.70
-      ground_dribble_recovery: 0.10
-      wall_roll_setup: 0.08
-      wall_under_ball: 0.04
-      air_dribble_setup: 0.08
+      kickoff: 0.60
+      ground_dribble_recovery: 0.15
+      wall_roll_setup: 0.03
+      wall_under_ball: 0.00
+      air_dribble_setup: 0.00
       high_aerial_reset: 0.00
+      defend_roll_to_net: 0.09
+      opponent_dribble: 0.08
+      fifty_fifty: 0.05
+      loose_midfield: 0.03
     stage_3_freestyle_focus:
-      kickoff: 0.65
-      ground_dribble_recovery: 0.10
-      wall_roll_setup: 0.08
-      wall_under_ball: 0.04
-      air_dribble_setup: 0.07
-      high_aerial_reset: 0.06
+      kickoff: 0.60
+      ground_dribble_recovery: 0.15
+      wall_roll_setup: 0.03
+      wall_under_ball: 0.00
+      air_dribble_setup: 0.00
+      high_aerial_reset: 0.00
+      defend_roll_to_net: 0.09
+      opponent_dribble: 0.08
+      fifty_fifty: 0.05
+      loose_midfield: 0.03
     stage_4_ssl_complete:
       # Stage 4 had raised kickoff 0.65 -> 0.75 and cut every drill. New mix: kickoff 0.60,
       # ground dribble recovery 0.12, wall/air drills 0.28.
       kickoff: 0.60
-      ground_dribble_recovery: 0.12
-      wall_roll_setup: 0.08
-      wall_under_ball: 0.07
-      air_dribble_setup: 0.07
-      high_aerial_reset: 0.06
+      ground_dribble_recovery: 0.15
+      wall_roll_setup: 0.03
+      wall_under_ball: 0.00
+      air_dribble_setup: 0.00
+      high_aerial_reset: 0.00
+      defend_roll_to_net: 0.09
+      opponent_dribble: 0.08
+      fifty_fifty: 0.05
+      loose_midfield: 0.03
 
 reward_schedule:
   zero_sum_opponent_weight: 1.00
@@ -123,7 +139,7 @@ rewards:
   speed_toward_ball: 0.35         # Moving toward ball when contesting/attacking; adds attacking pace, small hesitation penalty near ball
   face_ball: 0.08                 # Small nose-toward-ball alignment within 3000 uu
   possession_carry: 0.45          # Generic close-control ground pushing toward opponent net (reduced so roof carries pay more)
-  roof_dribble: 14.0              # Sustained ball balance on hood/roof while advancing toward opponent net (capped, grows with carry duration)
+  roof_dribble: 11.0              # Sustained ball balance on hood/roof while advancing toward opponent net (capped, grows with carry duration)
   kickoff: 25.0                   # Once per kickoff: fast first touch and winning the first contest
 
   # Contact-gated shooting and defense
@@ -137,13 +153,13 @@ rewards:
   recover_1v1: 1.5                # Wheels-down recovery facing play after airborne ball interaction
 
   # Contact-Gated Aerial & Freestyle Mechanics
-  aerial_touch: 6.0               # Airborne ball touch scaling with height & air distance
-  air_dribble: 5.5                # Touch-gated airborne carry & follow-up touches toward net
-  flip_reset_gated: 14.0          # ZERO on obtain; pays ONLY when reset flip is used on ball toward net
-  flick: 12.0                     # Dodge flick off a real roof carry launching ball toward net (more after longer carry / on target)
-  pressure_flick: 10.0            # Extra bonus for flicking over a nearby defender (<1300 uu)
-  musty_flick: 6.0                # Backflip scoop touch launching ball toward net
-  wall_pop_setup: 6.0             # Wall ball-touch popping up & infield + follow-up air touch bonus
+  aerial_touch: 1.0               # Airborne ball touch scaling with height & air distance
+  air_dribble: 0.0                # Touch-gated airborne carry & follow-up touches toward net
+  flip_reset_gated: 0.0          # ZERO on obtain; pays ONLY when reset flip is used on ball toward net
+  flick: 10.0                     # Dodge flick off a real roof carry launching ball toward net (more after longer carry / on target)
+  pressure_flick: 8.0            # Extra bonus for flicking over a nearby defender (<1300 uu)
+  musty_flick: 0.0                # Backflip scoop touch launching ball toward net
+  wall_pop_setup: 0.0             # Wall ball-touch popping up & infield + follow-up air touch bonus
   chain_dash_progress: 0.8        # Real wave/wall dash ONLY when advancing toward ball (capped 4/ep)
   speed_flip: 7.0                 # Dodge/half-flip that adds >300 uu/s toward ball (or own goal side when recovering), >800 uu from ball, from floor; 1.5 s cooldown; small penalty for unrecovered roof landing
   empty_wall_jump: -1.0           # Penalty for jumping off high wall far from ball
