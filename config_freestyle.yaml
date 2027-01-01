@@ -1,0 +1,48 @@
+# Solo Wall-to-Air Freestyle Trainer Config (obs 89, actions 90)
+paths:
+  collision_meshes: collision_meshes
+  checkpoints_dir: checkpoints_freestyle
+  checkpoints_cpp_dir: checkpoints_freestyle
+  data_dir: data_freestyle
+
+environment:
+  team_size: 1
+  spawn_opponents: false
+  action_repeat: 8
+  rlbot_delay: true
+  game_timeout_seconds: 9.0
+  no_touch_timeout_seconds: 5.0
+
+training:
+  device: cuda
+  num_games: 1024
+  num_threads: 64
+  ts_per_iteration: 200000
+  ppo_batch_size: 200000
+  ppo_minibatch_size: 50000
+  ppo_epochs: 2
+  ppo_ent_coef: 0.012
+  ppo_clip_range: 0.2
+  gae_gamma: 0.99
+  gae_lambda: 0.95
+  policy_lr: 0.00025
+  critic_lr: 0.00025
+  cosine_lr_enabled: true
+  cosine_lr_min: 0.00005
+  cosine_lr_period_ts: 1000000000
+  standardize_obs: true
+  standardize_returns: true
+  save_every_ts: 10000000
+  n_checkpoints_to_keep: 10
+  timestep_limit: 0
+  random_seed: 1337
+  add_layer_norm: true
+  shared_head_layer_sizes: [512, 512]
+  policy_layer_sizes: [512, 512]
+  critic_layer_sizes: [512, 512]
+
+rlbot:
+  agent_id: fleu0411/rl-wall-freestyle-bot
+  deterministic: true
+  auto_reload_seconds: 60.0
+  scripted_wall_setup: true

@@ -51,3 +51,10 @@ add_executable(eval_league
 )
 target_include_directories(eval_league PRIVATE src "${GIGALEARN_DIR}/GigaLearnCPP/src" /root/rl-freestyle-bot/cpp/third_party/libtorch/include /root/rl-freestyle-bot/cpp/third_party/libtorch/include/torch/csrc/api/include)
 target_link_libraries(eval_league PRIVATE GigaLearnCPP "${TORCH_LIBRARIES}")
+
+
+add_executable(WallFreestyleTrainer
+    src/WallFreestyleMain.cpp
+)
+target_include_directories(WallFreestyleTrainer PRIVATE src "${GIGALEARN_DIR}/GigaLearnCPP/src")
+target_link_libraries(WallFreestyleTrainer PRIVATE GigaLearnCPP)

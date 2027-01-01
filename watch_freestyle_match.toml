@@ -1,0 +1,25 @@
+#:schema https://rlbot.org/schemas/match.json
+# Solo freestyle showcase on DFH Stadium (Unlimited time, Steam, RLBot v5).
+[rlbot]
+launcher = "Steam"
+auto_start_agents = true
+wait_for_agents = true
+
+[match]
+game_mode = "Soccer"
+# DFH Stadium
+game_map_upk = "Stadium_P"
+skip_replays = false
+start_without_countdown = true
+existing_match_behavior = "Restart"
+enable_rendering = false
+enable_state_setting = true
+freeplay = false
+
+[mutators]
+match_length = "Unlimited"
+boost_amount = "Unlimited"
+
+[[cars]]
+config_file = "rlbot_bot/freestyle_bot.toml"
+team = "Blue"

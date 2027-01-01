@@ -1,0 +1,15 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+name = "Fleu Freestyle Bot"
+agent_id = "fleu0411/rl-wall-freestyle-bot"
+run_command = "..\\.venv\\Scripts\\python.exe -u freestyle_bot.py"
+run_command_linux = "../.venv/bin/python -u freestyle_bot.py"
+loadout_file = "loadout.toml"
+
+[details]
+developer = "fleu0411"
+description = "Wall-to-air freestyle bot with scripted wall setup and solo RL policy"
+fun_fact = "Rolls the ball up the side wall and freestyles in the air"
+source_link = "https://github.com/fleu0411/rl-freestyle-bot"
+language = "Python + C++"
+tags = ["1v1", "freestyle", "solo"]
