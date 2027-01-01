@@ -1,0 +1,29 @@
+--- backups/pre-threadbatch-20270101/ThreadPool.h	2027-01-01 13:02:37.968391249 +0000
++++ cpp/third_party/GigaLearnCPP-Leak/GigaLearnCPP/RLGymCPP/src/RLGymCPP/ThreadPool.h	2027-01-01 23:42:31.350204285 +0000
+@@ -25,9 +25,23 @@
+ 		}
+ 
+ 		void StartBatchedJobs(std::function<void(int)> func, int num, bool async) {
+-
+-			for (int i = 0; i < num; i++)
+-				StartJobAsync(func, i);
++			// Submit one job per worker thread, each handling a contiguous range of
++			// indices, instead of one job per index. Same work, far less enqueue overhead.
++			int workers = std::max(1, GetNumThreads());
++			int chunks = std::min(num, workers);
++			if (chunks <= 1) {
++				for (int i = 0; i < num; i++)
++					func(i);
++				return;
++			}
++			for (int c = 0; c < chunks; c++) {
++				int begin = (int)((int64_t)num * c / chunks);
++				int end = (int)((int64_t)num * (c + 1) / chunks);
++				StartJobAsync([func, begin, end]() {
++					for (int i = begin; i < end; i++)
++						func(i);
++				});
++			}
+ 
+ 			if (!async)
+ 				WaitUntilDone();
