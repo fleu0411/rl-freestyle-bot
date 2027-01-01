@@ -135,22 +135,29 @@ int main() {
 
         auto s0 = MakeState(Vec(0, 2500, 900), Vec(0, 400, 100), Vec(0, 2400, 760), Vec(0, 400, 100), false, false, false);
         rew.Reset(s0);
-        // Step 1: 4-wheel flip reset under ball (no flip -> has flip)
-        auto s1 = MakeState(Vec(0, 2550, 920), Vec(0, 420, 150), Vec(0, 2460, 790), Vec(0, 420, 150), false, true, false, true);
+        // Advance past 0.35s state-setter grace window (6 steps = 0.40s) without flip
+        for (int k = 0; k < 6; ++k) {
+            auto sg = MakeState(Vec(0, 2500 + k * 8, 900), Vec(0, 400, 100), Vec(0, 2420 + k * 8, 760), Vec(0, 400, 100), false, false, false);
+            rew.GetReward(sg.players[0], sg, false);
+        }
+        // Step 1: 4-wheel flip reset under ball (upside down so -up points up toward ball!)
+        auto s1 = MakeState(Vec(0, 2550, 920), Vec(0, 420, 150), Vec(0, 2530, 800), Vec(0, 420, 150), false, true, false, true, false, Vec(0, 1, 0), Vec(0, 0, -1));
         float rReset1 = rew.GetReward(s1.players[0], s1, false);
         CHECK(stats.total_flip_resets.load() == 1, "First flip reset counted");
         CHECK(rReset1 < cfg.w_flip_reset_followup, "Raw reset alone pays less than followup");
 
-        // Step 2: Idle step in air (nose pitched down for musty)
+        // Step 2: Idle step in air (nose pitched sharply down for musty)
         auto s2 = MakeState(Vec(0, 2650, 940), Vec(0, 420, 80), Vec(0, 2560, 810), Vec(0, 420, 80), false, true, false, false, false, Vec(0, 0.5f, -0.86f));
         rew.GetReward(s2.players[0], s2, false);
 
-        // Step 3: Start flip (musty pose!)
+        // Step 3: Start backflip (pitch = +1.0, nose pitched down!)
         auto s3 = MakeState(Vec(0, 2750, 950), Vec(0, 420, 40), Vec(0, 2660, 830), Vec(0, 450, 120), false, false, true, false, false, Vec(0, 0.5f, -0.86f));
+        s3.players[0].prevAction[2] = 1.0f;
         rew.GetReward(s3.players[0], s3, false);
 
-        // Step 4: Contact ball with musty flick (big +vz and +vy toward net)
-        auto s4 = MakeState(Vec(300, 3500, 800), Vec(450, 1650, 420), Vec(280, 3400, 720), Vec(400, 1000, 200), false, false, true, true);
+        // Step 4: Contact ball with musty flick (active pitch rotation + big +vz and +vy toward net)
+        auto s4 = MakeState(Vec(300, 3500, 800), Vec(450, 1650, 460), Vec(280, 3400, 720), Vec(400, 1000, 200), false, false, true, true, false, Vec(0.1f, 0.8f, 0.59f), Vec(0, -0.59f, 0.8f));
+        s4.players[0].angVel = s4.players[0].rotMat.right * 4.5f;
         float rFollow = rew.GetReward(s4.players[0], s4, false);
         CHECK(stats.total_flip_reset_followups.load() == 1, "Flip reset followup counted");
         CHECK(stats.musty_air.load() == 1, "Air musty counted");

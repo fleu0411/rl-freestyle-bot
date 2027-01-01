@@ -210,6 +210,7 @@ struct WallFreestyleStats {
         char timeBuf[64];
         std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&nowT));
         int64_t step = total_timesteps.load(std::memory_order_relaxed);
+        if (step < 200000) return;
         std::ofstream f(data_dir / "milestones.jsonl", std::ios::app);
         if (f.is_open()) {
             f << "{\"step\":" << step
@@ -231,6 +232,7 @@ struct WallFreestyleStats {
             char timeBuf[64];
             std::strftime(timeBuf, sizeof(timeBuf), "%Y-%m-%dT%H:%M:%SZ", std::gmtime(&nowT));
             int64_t step = total_timesteps.load(std::memory_order_relaxed);
+            if (step < 200000) return;
             std::ofstream f(data_dir / "milestones.jsonl", std::ios::app);
             if (f.is_open()) {
                 f << "{\"step\":" << step
@@ -431,6 +433,7 @@ public:
 
     // Previous state
     bool prevHasFlip = true;
+    int noFlipSteps = 0;
     bool prevOnWall = false;
     bool prevIsFlipping = false;
     Vec prevBallVel{0, 0, 0};
@@ -523,6 +526,7 @@ public:
         if (!initialState.players.empty()) {
             const auto& car = initialState.players[0];
             prevHasFlip = HasFlipNow(car);
+            noFlipSteps = 0;
             prevOnWall = IsOnWall(car);
             prevIsFlipping = car.isFlipping;
             prevCarFwd = car.rotMat.forward;
@@ -561,13 +565,21 @@ public:
         float rMusty = 0.0f;
         float rPen = 0.0f;
 
+        // Track consecutive airborne steps without a flip (prevents spawn/state-setter false resets)
+        if (!prevHasFlip && !car.isOnGround) noFlipSteps++;
+        else noFlipSteps = 0;
+
         // Track flip initiation (for musty, directional air flick, flip-reset followup, far-flip guard)
         bool startedFlip = (car.isFlipping && !prevIsFlipping);
         if (startedFlip) {
             flipStartStep = stepCount;
-            // Musty pose: nose pitched down (fwd.z < -0.22) or car inverted (up.z < -0.15) right before/at flip
-            flipWasMustyPose = (prevCarFwd.z < -0.22f || prevCarUp.z < -0.15f || car.rotMat.forward.z < -0.25f);
-            flipWasFromGround = (cPos.z < 180.0f);
+            // Tightened Musty pose: actual backflip (pitch > 0.5) while nose pitched downward (fwd.z < -0.35)
+            // and car under/near ball height, with backward pitch angular velocity.
+            const bool backflipInput = (car.prevAction[2] > 0.5f);
+            const bool noseDown = (prevCarFwd.z < -0.35f || car.rotMat.forward.z < -0.35f);
+            const bool inverted = (prevCarUp.z < -0.20f);
+            flipWasMustyPose = (elapsed >= 0.35f) && backflipInput && (noseDown || inverted);
+            flipWasFromGround = (cPos.z < 160.0f);
             flipWasFromReset = hasResetFlip;
 
             // Anti-exploit: penalize random flip farming far from the ball
@@ -605,21 +617,42 @@ public:
         if (validTouch) {
             const float timeSincePrevTouch = (float)(stepCount - lastTouchStep) * dt;
             const float dvz = bVel.z - prevBallVel.z;
+            const float dvy = bVel.y - prevBallVel.y;
             const float bSpeed = SafeNorm(bVel);
+            const bool pastGrace = (elapsed >= 0.35f);
 
-            // Detect Flip Reset (all 4 wheels touched ball in air: didn't have flip -> now has flip)
-            const bool isFlipReset = carAir && ballAir && !prevHasFlip && nowHasFlip && !car.isOnGround;
+            // Tightened Flip Reset:
+            // - Past 0.35s state-setter grace window
+            // - Fully airborne away from floor/wall (car z >= 320, ball z >= 350)
+            // - Flip was genuinely spent for >= 2 consecutive airborne steps
+            // - Underside (4 wheels, -car.rotMat.up) facing ball (>= 0.45 dot)
+            // - RocketSim restored flip on this contact (!prevHasFlip -> nowHasFlip)
+            const float undersideAlign = (-car.rotMat.up).Dot(dirToBall);
+            const bool isFlipReset = pastGrace && carAir && ballAir
+                && !onWall && !car.isOnGround
+                && (cPos.z >= 320.0f) && (bPos.z >= 350.0f)
+                && (noFlipSteps >= 2) && !prevHasFlip && nowHasFlip
+                && (undersideAlign >= 0.45f);
             const bool isUnderBall = (cPos.z < bPos.z - 35.0f) && (std::hypot(cPos.x - bPos.x, cPos.y - bPos.y) < 270.0f);
 
             // Detect flip-use followup touch (using a regained flip from a reset to hit the ball)
-            const bool usedResetFlip = hasResetFlip && flipWasFromReset
+            const bool usedResetFlip = pastGrace && hasResetFlip && flipWasFromReset
                 && ((stepCount - flipStartStep) * dt <= 0.55f)
                 && ((stepCount - resetGainStep) * dt <= 2.5f);
 
-            // Detect Musty Flick (backflip from nose-down / inverted pose popping ball up & toward net)
-            const bool isMustyTouch = flipWasMustyPose
-                && ((stepCount - flipStartStep) * dt <= 0.48f)
-                && (dvz > 220.0f) && (bVel.y > 380.0f) && (bSpeed > 700.0f);
+            // Tightened Musty Flick:
+            // - Past 0.35s grace window
+            // - Actual backflip/flip-cancel from nose-down/inverted pose with active pitch rotation
+            // - Car airborne for air musty (or ground-initiated), nose/underside scooping ball up & forward
+            // - Strong upward AND forward velocity change (dvz >= 320, dvy >= 300, bVel.y >= 650, speed >= 1000)
+            const float pitchAngVel = std::fabs(car.angVel.Dot(car.rotMat.right));
+            const bool noseOrBellyContact = (car.rotMat.forward.Dot(dirToBall) > 0.25f) || (undersideAlign > 0.25f);
+            const bool mustyAirValid = flipWasFromGround || (carAir && cPos.z >= 250.0f && bPos.z >= 280.0f);
+            const bool isMustyTouch = pastGrace && flipWasMustyPose && mustyAirValid
+                && ((stepCount - flipStartStep) * dt <= 0.45f)
+                && (pitchAngVel >= 2.0f) && noseOrBellyContact
+                && (dvz >= 320.0f) && (dvy >= 300.0f)
+                && (bVel.y >= 650.0f) && (bSpeed >= 1000.0f);
 
             // ---- Stage A: Controlled Air Touch ----
             if (ballAir && carAir) {
@@ -642,7 +675,7 @@ public:
                 }
                 if (curChainLen > bestChainEp) {
                     bestChainEp = curChainLen;
-                    if (stats) stats->MaybeRecordChainRecord(bestChainEp);
+                    if (stats && pastGrace) stats->MaybeRecordChainRecord(bestChainEp);
                 }
 
                 // ---- Stage B+: Air Dribble Chain & Ball-to-Net Progress ----
