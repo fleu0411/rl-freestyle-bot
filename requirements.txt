@@ -1,0 +1,8 @@
+# Core RL + RocketSim + RLBot v5 stack (Python 3.12 recommended)
+# Note: Install PyTorch with CUDA separately on Windows (setup.ps1 does this automatically).
+rlgym[rl-sim]==2.0.1
+rlgym-ppo @ git+https://github.com/AechPro/rlgym-ppo
+rlbot>=2.0.0.beta
+pyyaml>=6.0
+numpy<2.0
+pytest>=8.0

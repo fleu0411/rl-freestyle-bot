@@ -1,0 +1,21 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+name = "FreestyleRL"
+loadout_file = "loadout.toml"
+root_dir = ""
+run_command = "..\\.venv\\Scripts\\python.exe bot.py"
+run_command_linux = "../.venv/bin/python bot.py"
+agent_id = "fleu0411/rl-freestyle-bot"
+logo_file = ""
+
+[details]
+description = """
+Reinforcement-learning Rocket League freestyle & competitive bot trained with
+RLGym v2, RocketSim, and rlgym-ppo. Automatically loads the latest trained checkpoint.
+Offline matches only.
+"""
+fun_fact = "Trained to wall-takeoff, air dribble, multi-reset, wave dash, and play safe under pressure."
+source_link = "https://github.com/fleu0411/rl-freestyle-bot"
+developer = "fleu0411"
+language = "Python"
+tags = ["1v1"]
