@@ -26,6 +26,7 @@ class WallFreestyleStateSetter : public RLGC::StateSetter {
 public:
     std::mt19937 rng;
     std::atomic<int>* stagePtr; // 0=A, 1=B, 2=C, 3=D
+    int current_variant = 4;
 
     explicit WallFreestyleStateSetter(uint32_t seed = 42, std::atomic<int>* curriculumStage = nullptr)
         : rng(seed), stagePtr(curriculumStage) {}
@@ -98,6 +99,7 @@ public:
         const float side = (Rand01() < 0.5f) ? 1.0f : -1.0f;
         const int stage = stagePtr ? stagePtr->load(std::memory_order_relaxed) : 0;
         const WallDrillVariant variant = SampleVariant(stage);
+        current_variant = (int)variant;
 
         if (variant == WallDrillVariant::PoppedOffWall) {
             // Ball just popped off side wall into reachable mid-air spot heading inward & toward Orange net (+Y).

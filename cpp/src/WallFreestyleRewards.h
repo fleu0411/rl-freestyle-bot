@@ -15,11 +15,16 @@
 #include <RLGymCPP/Rewards/Reward.h>
 #include <RLGymCPP/CommonValues.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cctype>
+#include <stdexcept>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <unordered_map>
 #include <iostream>
 #include <ctime>
 #include <filesystem>
@@ -117,16 +122,32 @@ struct WallFreestyleConfig {
     float w_ball_to_net_air = 1.8f;       // Controlled air touch moving ball toward net
     float w_no_bounce_dribble_goal = 12.0f; // Per chain touch (3..6), once per episode, scaled by placement
 
-    // Rolling curriculum gates
+    // Rolling curriculum gates (config_freestyle.yaml: curriculum_gates)
     int64_t rolling_window_steps = 40000000;
     int64_t rolling_min_observed_steps = 20000000;
     int64_t curriculum_check_interval = 10000000;
-    double gate_a_air_touches = 1.8;
-    double gate_a_chain = 1.4;
-    double gate_b_no_bounce_rate = 0.20;
-    double gate_b_chain = 3.0;
-    int gate_b_required_checks = 3;
-    int64_t gate_b_required_span = 20000000;
+    int64_t gate_min_episodes = 500;
+    double gate_a1_rate = 0.70;
+    double gate_a2_rate = 0.70;
+    double gate_b_chain5_rate = 0.70;
+    double gate_b_nobounce_goal_rate = 0.70;
+    double gate_b_placement = 0.50;
+    double gate_c_reset_touch_rate = 0.70;
+    double gate_c_nobounce_goal_rate = 0.70;
+    double gate_d_advanced_rate = 0.70;
+    // 0: no-bounce goals with average placement >= gate_b_placement (preferred)
+    // 1: each counted goal must individually be no-bounce and well placed
+    // 2: goals that are no-bounce or well placed
+    int gate_b_goal_mode = 0;
+    float close_distance = 380.0f;       // Existing air-dribble chain proximity gate
+    float chain_max_touch_interval = 1.15f;
+    float lost_ball_distance = 650.0f;   // Existing continuous proximity limit
+    int gate_a2_touches = 2;
+    int gate_b_chain_touches = 5;
+    int gate_required_checks = 3;
+    int64_t gate_required_span = 20000000;
+    float w_long_close_chain = 1.75f;
+    int long_chain_cap = 10;
 
     // Shot quality & goal weights
     float w_goal_base = 25.0f;
@@ -171,9 +192,187 @@ inline float CrossingPlacement(float x, float z) {
 
 inline float NoBounceDribbleGoalBonus(const WallFreestyleConfig& cfg, int stage, bool qualifies, bool weakRoller, int chain, float placement) {
     if (stage < 1 || !qualifies || weakRoller || chain < 3) return 0.0f;
-    int capped = std::min(chain, 6);
-    return cfg.w_no_bounce_dribble_goal * (float)capped * (0.5f + 0.5f * std::clamp(placement, 0.0f, 1.0f));
+    int capped = std::min(chain, cfg.long_chain_cap);
+    return cfg.w_no_bounce_dribble_goal * (float)capped * (0.35f + 0.65f * std::clamp(placement, 0.0f, 1.0f));
 }
+
+inline float LongCloseChainReward(const WallFreestyleConfig& cfg, int chain) {
+    if (chain < 2 || chain > cfg.long_chain_cap) return 0.0f;
+    float units = chain < 5 ? 0.5f + 0.5f * (float)(chain - 1)
+                            : 3.5f + 1.0f * (float)(chain - 5);
+    return cfg.w_long_close_chain * units;
+}
+
+// Reads the top-level curriculum_gates section. Unknown keys or invalid values
+// stop training so a typo cannot silently leave the defaults in place.
+inline void LoadWallCurriculumConfig(const std::string& path, WallFreestyleConfig& cfg) {
+    std::ifstream in(path);
+    if (!in.is_open()) throw std::runtime_error("Cannot open curriculum config: " + path);
+    auto trim = [](std::string x) {
+        size_t a = x.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        size_t b = x.find_last_not_of(" \t\r\n");
+        return x.substr(a, b - a + 1);
+    };
+
+    std::unordered_map<std::string, std::function<void(const std::string&)>> fields;
+    auto number = [](const std::string& v) {
+        size_t used = 0;
+        double d = std::stod(v, &used);
+        if (used != v.size() || !std::isfinite(d)) throw std::runtime_error("Invalid number: " + v);
+        return d;
+    };
+    auto rate = [&](const char* k, double& dst) {
+        fields[k] = [&, k](const std::string& v) {
+            double d = number(v);
+            if (d < 0.0 || d > 1.0) throw std::runtime_error(std::string(k) + " must be between 0 and 1");
+            dst = d;
+        };
+    };
+    auto integer = [&](const char* k, int64_t& dst, int64_t lo) {
+        fields[k] = [&, k, lo](const std::string& v) {
+            double d = number(v);
+            if (d < (double)lo || d > 1e15 || std::floor(d) != d)
+                throw std::runtime_error(std::string(k) + " has an invalid integer value");
+            dst = (int64_t)d;
+        };
+    };
+    auto small = [&](const char* k, int& dst, int lo, int hi) {
+        fields[k] = [&, k, lo, hi](const std::string& v) {
+            double d = number(v);
+            if (d < lo || d > hi || std::floor(d) != d)
+                throw std::runtime_error(std::string(k) + " has an invalid integer value");
+            dst = (int)d;
+        };
+    };
+    auto real = [&](const char* k, float& dst) {
+        fields[k] = [&, k](const std::string& v) {
+            double d = number(v);
+            if (d < 0.0 || d > 100000.0) throw std::runtime_error(std::string(k) + " is out of range");
+            dst = (float)d;
+        };
+    };
+
+    rate("a_controlled_touch", cfg.gate_a1_rate);
+    rate("a_two_close_touches", cfg.gate_a2_rate);
+    rate("b_chain5", cfg.gate_b_chain5_rate);
+    rate("b_nobounce_goal", cfg.gate_b_nobounce_goal_rate);
+    rate("b_placement", cfg.gate_b_placement);
+    rate("c_reset_touch", cfg.gate_c_reset_touch_rate);
+    rate("c_nobounce_goal", cfg.gate_c_nobounce_goal_rate);
+    rate("d_advanced_move", cfg.gate_d_advanced_rate);
+    integer("rolling_window_steps", cfg.rolling_window_steps, 2000000);
+    integer("min_observed_steps", cfg.rolling_min_observed_steps, 1);
+    integer("check_interval_steps", cfg.curriculum_check_interval, 1);
+    integer("min_episodes", cfg.gate_min_episodes, 1);
+    integer("required_span_steps", cfg.gate_required_span, 0);
+    integer("min_steps_stage_a", cfg.min_steps_stage_a, 0);
+    integer("min_steps_stage_b", cfg.min_steps_stage_b, 0);
+    integer("min_steps_stage_c", cfg.min_steps_stage_c, 0);
+    small("required_checks", cfg.gate_required_checks, 1, 1000);
+    small("a_close_chain_touches", cfg.gate_a2_touches, 2, 100);
+    small("b_close_chain_touches", cfg.gate_b_chain_touches, 2, 100);
+    small("long_chain_cap", cfg.long_chain_cap, 3, 100);
+    real("close_distance", cfg.close_distance);
+    real("chain_max_touch_interval", cfg.chain_max_touch_interval);
+    real("lost_ball_distance", cfg.lost_ball_distance);
+    real("long_close_chain_reward", cfg.w_long_close_chain);
+    real("no_bounce_dribble_goal_reward", cfg.w_no_bounce_dribble_goal);
+    fields["b_goal_mode"] = [&](const std::string& v) {
+        if (v == "nobounce_and_average_placement") cfg.gate_b_goal_mode = 0;
+        else if (v == "nobounce_and_each_placed") cfg.gate_b_goal_mode = 1;
+        else if (v == "nobounce_or_placed") cfg.gate_b_goal_mode = 2;
+        else throw std::runtime_error("Invalid b_goal_mode: " + v);
+    };
+    fields["auto_advance"] = [&](const std::string& v) {
+        if (v == "true") cfg.auto_advance = true;
+        else if (v == "false") cfg.auto_advance = false;
+        else throw std::runtime_error("auto_advance must be true or false");
+    };
+
+    bool inSection = false, found = false;
+    std::unordered_set<std::string> seen;
+    std::string line;
+    int lineNo = 0;
+    while (std::getline(in, line)) {
+        ++lineNo;
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line.resize(hash);
+        std::string t = trim(line);
+        if (t.empty()) continue;
+        if (!std::isspace((unsigned char)line[0])) {
+            inSection = (t == "curriculum_gates:");
+            if (inSection) {
+                if (found) throw std::runtime_error("Duplicate curriculum_gates section");
+                found = true;
+            } else if (t.rfind("curriculum_gates", 0) == 0) {
+                throw std::runtime_error("curriculum_gates must be a YAML block section");
+            }
+            continue;
+        }
+        if (!inSection) continue;
+        try {
+            size_t colon = t.find(':');
+            if (colon == std::string::npos) throw std::runtime_error("Expected key: value");
+            std::string k = trim(t.substr(0, colon)), v = trim(t.substr(colon + 1));
+            if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\'')))
+                v = v.substr(1, v.size() - 2);
+            auto it = fields.find(k);
+            if (it == fields.end()) throw std::runtime_error("Unknown curriculum_gates key: " + k);
+            if (!seen.insert(k).second) throw std::runtime_error("Duplicate curriculum_gates key: " + k);
+            it->second(v);
+        } catch (const std::exception& e) {
+            throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": " + e.what());
+        }
+    }
+}
+
+enum GateMetric : int {
+    GM_EPISODES = 0,
+    GM_A1,
+    GM_A2,
+    GM_CHAIN5,
+    GM_NOBOUNCE,
+    GM_GOOD_PLACEMENT,
+    GM_NOBOUNCE_PLACED,
+    GM_NOBOUNCE_OR_PLACED,
+    GM_RESET_TOUCH,
+    GM_GOALS,
+    GM_GOAL_PLACEMENT,
+    GM_NOBOUNCE_PLACEMENT,
+    GM_MULTI2,
+    GM_MULTI3,
+    GM_MULTI4,
+    GM_ARSENAL,
+    GM_TKO,
+    GM_POGO,
+    GM_MUSTY_AIR,
+    GM_MUSTY_GROUND,
+    GM_COUNT
+};
+
+inline const char* GateMetricKey(int m) {
+    static const char* keys[GM_COUNT] = {
+        "episodes", "gate_a1_rate", "gate_a2_rate", "chain5_rate",
+        "nobounce_goal_rate", "good_placement_goal_rate",
+        "nobounce_placed_goal_rate", "nobounce_or_placed_goal_rate",
+        "reset_touch_rate", "goal_rate", "", "",
+        "advanced_multi_reset_2_rate", "advanced_multi_reset_3_rate",
+        "advanced_multi_reset_4_rate", "advanced_arsenal_musty_rate",
+        "advanced_tko_rate", "advanced_pogo_rate",
+        "advanced_musty_air_rate", "advanced_musty_ground_rate"
+    };
+    return keys[m];
+}
+inline const char* StartVariantName(int v) {
+    static const char* names[4] = {"PoppedOffWall", "RollingUpWall", "UnderBallAir", "NearWallMidAir"};
+    return v >= 0 && v < 4 ? names[v] : "Unknown";
+}
+// Buckets 0-3 are the start variants; bucket 4 is reserved for unknown starts.
+using GateCounts = std::array<std::array<int64_t, GM_COUNT>, 5>;
+
+
+
 
 // ---- Thread-safe Stats Tracker for Wall Freestyle ----
 struct WallFreestyleStats {
@@ -316,13 +515,32 @@ struct WallFreestyleStats {
     std::atomic<int64_t> no_bounce_dribble_goals{0};
     std::atomic<int64_t> rew_no_bounce_milli{0};
 
+    std::array<std::array<std::atomic<int64_t>, GM_COUNT>, 5> gate_counts{};
+
     struct RollSnap {
         int64_t ts = 0, episodes = 0, air = 0, chain = 0, noBounce = 0, chainGoals = 0, resetFollowups = 0;
+        GateCounts gates{};
     };
     struct RollingMetrics {
         int64_t episodes = 0, span = 0;
         double airTouches = 0, chain = 0, noBounceRate = 0, goalChainRate = 0, resetFollowRate = 0;
+        GateCounts gates{};
+
+        int64_t Count(int m) const {
+            int64_t n = 0;
+            for (int v = 0; v < 5; ++v) n += gates[v][m];
+            return n;
+        }
+        double Rate(int m) const {
+            int64_t n = Count(GM_EPISODES);
+            return n > 0 ? (double)Count(m) / (double)n : 0.0;
+        }
+        double NoBouncePlacement() const {
+            int64_t n = Count(GM_NOBOUNCE);
+            return n > 0 ? (double)Count(GM_NOBOUNCE_PLACEMENT) / (1000.0 * (double)n) : 0.0;
+        }
     };
+    int64_t active_rolling_window = 40000000;
     std::mutex roll_mutex;
     std::deque<RollSnap> roll_snaps;
     int64_t last_check_ts = -1;
@@ -338,6 +556,9 @@ struct WallFreestyleStats {
         c.noBounce = no_bounce_dribble_goals.load(std::memory_order_relaxed);
         c.chainGoals = goals_off_chains.load(std::memory_order_relaxed);
         c.resetFollowups = total_flip_reset_followups.load(std::memory_order_relaxed);
+        for (int v = 0; v < 5; ++v)
+            for (int k = 0; k < GM_COUNT; ++k)
+                c.gates[v][k] = gate_counts[v][k].load(std::memory_order_relaxed);
         return c;
     }
 
@@ -360,6 +581,9 @@ struct WallFreestyleStats {
         RollingMetrics m;
         m.span = ts - base.ts;
         m.episodes = now.episodes - base.episodes;
+        for (int v = 0; v < 5; ++v)
+            for (int k = 0; k < GM_COUNT; ++k)
+                m.gates[v][k] = now.gates[v][k] - base.gates[v][k];
         if (m.episodes > 0) {
             double e = (double)m.episodes;
             m.airTouches = (double)(now.air - base.air) / e;
@@ -383,7 +607,7 @@ struct WallFreestyleStats {
         {
             std::ofstream f(tmp, std::ios::trunc);
             if (!f.is_open()) return;
-            f << curriculum_stage.load(std::memory_order_relaxed) << " " << stage_enter_ts << "\n";
+            f << curriculum_stage.load(std::memory_order_relaxed) << " " << stage_enter_ts << " " << 70 << "\n";
         }
         std::error_code ec;
         std::filesystem::rename(tmp, data_dir / "curriculum_state.txt", ec);
@@ -397,8 +621,20 @@ struct WallFreestyleStats {
         int64_t entered = 0;
         if (!(f >> st >> entered)) return false;
         if (st < 0 || st > 3 || entered < 0) return false;
+        int version = 0;
+        if (!(f >> version)) version = 0;
         curriculum_stage.store(st, std::memory_order_relaxed);
         stage_enter_ts = std::min(entered, currentTs);
+        if (version != 70) {
+            if (st > 0) {
+                std::cout << "[Curriculum] Saved stage " << StageName(st)
+                          << " was reached under older gates; returning to stage A to re-earn stages under the current gates."
+                          << std::endl;
+                curriculum_stage.store(0, std::memory_order_relaxed);
+                stage_enter_ts = currentTs;
+            }
+            SaveCurriculumLocked();
+        }
         return true;
     }
 
@@ -428,11 +664,32 @@ struct WallFreestyleStats {
         }
     }
 
+    static double BGoalRate(const WallFreestyleConfig& cfg, const RollingMetrics& m) {
+        if (cfg.gate_b_goal_mode == 1) return m.Rate(GM_NOBOUNCE_PLACED);
+        if (cfg.gate_b_goal_mode == 2) return m.Rate(GM_NOBOUNCE_OR_PLACED);
+        return m.Rate(GM_NOBOUNCE);
+    }
+    static bool GatePasses(const WallFreestyleConfig& cfg, int stage, const RollingMetrics& m) {
+        if (m.Count(GM_EPISODES) < cfg.gate_min_episodes || m.span < cfg.rolling_min_observed_steps) return false;
+        switch (stage) {
+            case 0:
+                return m.Rate(GM_A1) >= cfg.gate_a1_rate && m.Rate(GM_A2) >= cfg.gate_a2_rate;
+            case 1:
+                return m.Rate(GM_CHAIN5) >= cfg.gate_b_chain5_rate &&
+                       BGoalRate(cfg, m) >= cfg.gate_b_nobounce_goal_rate &&
+                       (cfg.gate_b_goal_mode != 0 || m.NoBouncePlacement() + 1e-9 >= cfg.gate_b_placement);
+            case 2:
+                return m.Rate(GM_RESET_TOUCH) >= cfg.gate_c_reset_touch_rate &&
+                       m.Rate(GM_NOBOUNCE) >= cfg.gate_c_nobounce_goal_rate;
+            default:
+                return false;
+        }
+    }
+
     void MaybeAdvanceStage(const WallFreestyleConfig& cfg, int64_t ts) {
-        if (!cfg.auto_advance) return;
         std::lock_guard<std::mutex> lock(roll_mutex);
+        active_rolling_window = cfg.rolling_window_steps;
         int cur = curriculum_stage.load(std::memory_order_relaxed);
-        if (cur > 2) return;
         // Cheap early exit between checks, while still recording snapshots.
         if (!roll_snaps.empty() && ts - roll_snaps.back().ts < 2000000 &&
             last_check_ts >= 0 && ts - last_check_ts < cfg.curriculum_check_interval) return;
@@ -443,33 +700,74 @@ struct WallFreestyleStats {
         }
         if (ts - last_check_ts < cfg.curriculum_check_interval) return;
         last_check_ts = ts;
+        if (!cfg.auto_advance || cur >= 3) return;
 
-        bool enoughData = m.episodes >= 500 && m.span >= cfg.rolling_min_observed_steps;
-
-        if (cur == 0) {
-            if (enoughData && ts >= cfg.min_steps_stage_a &&
-                m.airTouches >= cfg.gate_a_air_touches && m.chain >= cfg.gate_a_chain) {
-                EnterStageLocked(1, ts);
-            }
-        } else if (cur == 1) {
-            bool pass = enoughData && m.noBounceRate >= cfg.gate_b_no_bounce_rate && m.chain >= cfg.gate_b_chain;
-            if (pass) {
-                if (bc_consecutive_checks == 0) bc_first_pass_ts = ts;
-                bc_consecutive_checks++;
-            } else {
-                bc_consecutive_checks = 0;
-                bc_first_pass_ts = -1;
-            }
-            if (bc_consecutive_checks >= cfg.gate_b_required_checks &&
-                (ts - bc_first_pass_ts) >= cfg.gate_b_required_span &&
-                (ts - stage_enter_ts) >= cfg.min_steps_stage_b) {
-                EnterStageLocked(2, ts);
-            }
-        } else if (cur == 2 && enoughData && (ts - stage_enter_ts) >= cfg.min_steps_stage_c) {
-            if (m.resetFollowRate >= 0.08 && m.goalChainRate >= 0.06) {
-                EnterStageLocked(3, ts);
-            }
+        if (GatePasses(cfg, cur, m)) {
+            if (bc_consecutive_checks == 0) bc_first_pass_ts = ts;
+            bc_consecutive_checks++;
+        } else {
+            bc_consecutive_checks = 0;
+            bc_first_pass_ts = -1;
         }
+        bool minimum = cur == 0 ? ts >= cfg.min_steps_stage_a
+                     : cur == 1 ? (ts - stage_enter_ts) >= cfg.min_steps_stage_b
+                                : (ts - stage_enter_ts) >= cfg.min_steps_stage_c;
+        if (minimum && bc_consecutive_checks >= cfg.gate_required_checks &&
+            (ts - bc_first_pass_ts) >= cfg.gate_required_span) {
+            EnterStageLocked(cur + 1, ts);
+        }
+    }
+
+    // The stats tracker keeps only the values needed for JSON thresholds.
+    WallFreestyleConfig stats_cfg;
+
+    std::string GateJson(const RollingMetrics& m, int checks) const {
+        std::ostringstream o;
+        o << std::fixed << std::setprecision(4);
+        for (int k = 1; k < GM_COUNT; ++k) {
+            if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT) continue;
+            o << "\"" << GateMetricKey(k) << "\":" << m.Rate(k) << ",";
+        }
+        int64_t goals = m.Count(GM_GOALS);
+        o << "\"gate_b_goal_rate\":" << BGoalRate(stats_cfg, m) << ",";
+        o << "\"rolling_avg_nobounce_goal_placement\":" << m.NoBouncePlacement() << ",";
+        o << "\"rolling_avg_goal_placement\":" << (goals > 0 ? m.Count(GM_GOAL_PLACEMENT) / (1000.0 * goals) : 0.0) << ",";
+        o << "\"gate_consecutive_checks\":" << checks << ",";
+        o << "\"gate_required_checks\":" << stats_cfg.gate_required_checks << ",";
+        o << "\"gate_required_span_steps\":" << stats_cfg.gate_required_span << ",";
+        o << "\"gate_a_passed\":" << (GatePasses(stats_cfg, 0, m) ? "true" : "false") << ",";
+        o << "\"gate_b_passed\":" << (GatePasses(stats_cfg, 1, m) ? "true" : "false") << ",";
+        o << "\"gate_c_passed\":" << (GatePasses(stats_cfg, 2, m) ? "true" : "false") << ",";
+        o << "\"gate_thresholds\":{"
+          << "\"gate_a1_rate\":" << stats_cfg.gate_a1_rate << ","
+          << "\"gate_a2_rate\":" << stats_cfg.gate_a2_rate << ","
+          << "\"chain5_rate\":" << stats_cfg.gate_b_chain5_rate << ","
+          << "\"gate_b_goal_rate\":" << stats_cfg.gate_b_nobounce_goal_rate << ","
+          << "\"rolling_avg_nobounce_goal_placement\":" << stats_cfg.gate_b_placement << ","
+          << "\"reset_touch_rate\":" << stats_cfg.gate_c_reset_touch_rate << ","
+          << "\"gate_c_nobounce_goal_rate\":" << stats_cfg.gate_c_nobounce_goal_rate << ","
+          << "\"advanced_move_rate\":" << stats_cfg.gate_d_advanced_rate << "},";
+        o << "\"stage_d_advanced_reached\":{";
+        for (int k = GM_MULTI2; k < GM_COUNT; ++k) {
+            if (k != GM_MULTI2) o << ",";
+            o << "\"" << GateMetricKey(k) << "\":"
+              << ((m.Count(GM_EPISODES) > 0 && m.Rate(k) >= stats_cfg.gate_d_advanced_rate) ? "true" : "false");
+        }
+        o << "},\"start_variants\":{";
+        for (int v = 0; v < 4; ++v) {
+            if (v) o << ",";
+            int64_t n = m.gates[v][GM_EPISODES];
+            o << "\"" << StartVariantName(v) << "\":{\"episodes\":" << n;
+            for (int k = 1; k < GM_COUNT; ++k) {
+                if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT) continue;
+                o << ",\"" << GateMetricKey(k) << "\":" << (n > 0 ? (double)m.gates[v][k] / n : 0.0);
+            }
+            int64_t nb = m.gates[v][GM_NOBOUNCE];
+            o << ",\"rolling_avg_nobounce_goal_placement\":"
+              << (nb > 0 ? m.gates[v][GM_NOBOUNCE_PLACEMENT] / (1000.0 * nb) : 0.0) << "}";
+        }
+        o << "},";
+        return o.str();
     }
 
     void WriteStats(const std::filesystem::path& dataDir, int64_t ts, double sps, const std::string& latestCkpt) {
@@ -507,11 +805,13 @@ struct WallFreestyleStats {
         RollingMetrics roll;
         int rollChecks = 0;
         int64_t rollStageSteps = 0;
+        std::string gateJson;
         {
             std::lock_guard<std::mutex> rl(roll_mutex);
-            roll = RollingLocked(ts, 40000000);
+            roll = RollingLocked(ts, active_rolling_window);
             rollChecks = bc_consecutive_checks;
             rollStageSteps = ts - stage_enter_ts;
+            gateJson = GateJson(roll, rollChecks);
             SaveCurriculumLocked();
         }
         std::ostringstream js;
@@ -557,6 +857,7 @@ struct WallFreestyleStats {
            << "\"rolling_span_steps\":" << roll.span << ","
            << "\"stage_b_consecutive_checks\":" << rollChecks << ","
            << "\"stage_steps\":" << rollStageSteps << ","
+           << gateJson
            << "\"latest_checkpoint\":\"" << latestCkpt << "\","
            << "\"reward_terms\":{"
                << "\"air_touch\":" << std::setprecision(3) << (((double)rew_air_touch_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
@@ -595,6 +896,19 @@ class WallFreestyleRewardSystem : public RLGC::Reward {
 public:
     WallFreestyleConfig cfg;
     WallFreestyleStats* stats;
+
+    const int* startVariantPtr = nullptr;
+    int episodeVariant = 4;
+    std::array<bool, GM_COUNT> epGate{};
+    int closeChain = 0;
+    int bestCloseChain = 0;
+    int paidCloseChain = 0;
+    int controlledAirTouches = 0;
+    int gateResetStep = -1;
+    bool lastTouchControlledAir = false;
+    bool gateGoalRecorded = false;
+    bool gateBounceSeen = false;
+    int64_t gateGoalPlacement = 0;
 
     // Per-episode state
     int stepCount = 0;
@@ -658,6 +972,24 @@ public:
         if (!stats || stepCount == 0) return;
         stats->total_episodes.fetch_add(1, std::memory_order_relaxed);
         stats->total_air_touches.fetch_add(epAirTouches, std::memory_order_relaxed);
+        {
+            int v = (episodeVariant >= 0 && episodeVariant < 4) ? episodeVariant : 4;
+            auto& counts = stats->gate_counts[v];
+            epGate[GM_A1] = controlledAirTouches >= 1;
+            epGate[GM_A2] = bestCloseChain >= cfg.gate_a2_touches;
+            epGate[GM_CHAIN5] = bestCloseChain >= cfg.gate_b_chain_touches;
+            for (int k = 1; k < GM_COUNT; ++k) {
+                if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT || k == GM_GOALS) continue;
+                if (epGate[k]) counts[k].fetch_add(1, std::memory_order_relaxed);
+            }
+            if (gateGoalRecorded) {
+                counts[GM_GOALS].fetch_add(1, std::memory_order_relaxed);
+                counts[GM_GOAL_PLACEMENT].fetch_add(gateGoalPlacement, std::memory_order_relaxed);
+                if (epGate[GM_NOBOUNCE])
+                    counts[GM_NOBOUNCE_PLACEMENT].fetch_add(gateGoalPlacement, std::memory_order_relaxed);
+            }
+            counts[GM_EPISODES].fetch_add(1, std::memory_order_relaxed);
+        }
         stats->total_chain_sum.fetch_add(bestChainEp, std::memory_order_relaxed);
         if (cleanDribbleGoal) stats->no_bounce_dribble_goals.fetch_add(1, std::memory_order_relaxed);
         stats->rew_no_bounce_milli.fetch_add((int64_t)(ep_r_no_bounce * 1000.0f), std::memory_order_relaxed);
@@ -676,6 +1008,14 @@ public:
 
     void Reset(const RLGC::GameState& initialState) override {
         FlushEpisodeStats();
+        episodeVariant = startVariantPtr ? *startVariantPtr : 4;
+        epGate.fill(false);
+        closeChain = bestCloseChain = paidCloseChain = controlledAirTouches = 0;
+        gateResetStep = -1;
+        lastTouchControlledAir = false;
+        gateGoalRecorded = false;
+        gateBounceSeen = false;
+        gateGoalPlacement = 0;
 
         stepCount = 0;
         elapsed = 0.0f;
@@ -750,6 +1090,12 @@ public:
         const bool onWall = IsOnWall(car);
         const bool nowHasFlip = HasFlipNow(car);
         if (bPos.z >= 240.0f) ballWasAirborne = true;
+
+        // Between touches, losing the ball breaks the controlled close chain.
+        if (!car.ballTouchedStep && !state.goalScored && dist >= cfg.lost_ball_distance)
+            closeChain = 0;
+        if (gateResetStep >= 0 && (car.isOnGround || onWall))
+            gateResetStep = -1;
 
         float rAirTouch = 0.0f;
         float rAirProx = 0.0f;
@@ -862,6 +1208,19 @@ public:
                     epTouchRewardSum += gain;
                 }
 
+                if (controlled) {
+                    controlledAirTouches++;
+                    if (closeChain > 0 && timeSincePrevTouch <= cfg.chain_max_touch_interval &&
+                        dist <= cfg.close_distance) {
+                        closeChain++;
+                    } else {
+                        closeChain = 1;
+                    }
+                    bestCloseChain = std::max(bestCloseChain, closeChain);
+                } else {
+                    closeChain = 0;
+                }
+
                 // Update air dribble chain
                 if (curChainLen > 0 && timeSincePrevTouch <= 1.15f && dist <= 380.0f) {
                     curChainLen++;
@@ -875,12 +1234,14 @@ public:
                 }
 
                 // ---- Stage B+: Air Dribble Chain & Ball-to-Net Progress ----
-                if (stage >= 1 && curChainLen >= 2 && controlled && epTouchRewardSum < cfg.max_touch_reward_per_ep) {
-                    int cappedChain = std::min(curChainLen, 8);
-                    float cGain = cfg.w_air_dribble_chain * (0.4f + 0.15f * (float)cappedChain);
-                    cGain = std::min(cGain, cfg.max_touch_reward_per_ep - epTouchRewardSum);
-                    rChain += cGain;
-                    epTouchRewardSum += cGain;
+                // Stage B+: increasing rewards for longer close chains, especially 5+.
+                // Each chain length pays only once per episode, up to long_chain_cap.
+                if (stage >= 1 && closeChain >= 2 && closeChain > paidCloseChain && closeChain <= cfg.long_chain_cap) {
+                    rChain += LongCloseChainReward(cfg, closeChain);
+                    paidCloseChain = closeChain;
+                }
+                if (stage >= 1 && curChainLen >= 2 && controlled && closeChain >= 2 &&
+                    epTouchRewardSum < cfg.max_touch_reward_per_ep) {
 
                     // Ball heading toward opponent net (+Y)
                     Vec toNet(0.0f - bPos.x, 5120.0f - bPos.y, 400.0f - bPos.z);
@@ -895,8 +1256,20 @@ public:
             } else {
                 // Ground touch resets air chain
                 curChainLen = 0;
+                closeChain = 0;
                 mustyPaidThisChain = false;
             }
+
+            lastTouchControlledAir = ballAir && carAir &&
+                ((bVel.z > -150.0f || bVel.y > 120.0f) && bSpeed < 2600.0f);
+
+            // Curriculum: a validated flip reset followed by a controlled air touch.
+            if (gateResetStep >= 0 && !isFlipReset) {
+                if (lastTouchControlledAir && (stepCount - gateResetStep) * dt <= 2.5f)
+                    epGate[GM_RESET_TOUCH] = true;
+                gateResetStep = -1;
+            }
+            if (isFlipReset) gateResetStep = stepCount;
 
             // ---- Flip Reset Detection & Multi-Reset / TKO / Pogo Tracking ----
             if (isFlipReset) {
@@ -910,6 +1283,7 @@ public:
                     tkoChainLen++;
                     if (stats) {
                         stats->tko_resets.fetch_add(1, std::memory_order_relaxed);
+                        epGate[GM_TKO] = true;
                         WallFreestyleStats::UpdateMax(stats->best_tko_chain, tkoChainLen);
                         stats->RecordMilestone("first_tko_reset", "{\"tko_chain\":" + std::to_string(tkoChainLen) + "}");
                     }
@@ -926,6 +1300,7 @@ public:
                     pogoChainLen++;
                     if (stats) {
                         stats->pogo_chains.fetch_add(1, std::memory_order_relaxed);
+                        epGate[GM_POGO] = true;
                         WallFreestyleStats::UpdateMax(stats->best_pogo_chain, pogoChainLen);
                         stats->RecordMilestone("first_pogo_chain", "{\"pogo_chain\":" + std::to_string(pogoChainLen) + "}");
                     }
@@ -961,12 +1336,15 @@ public:
                     WallFreestyleStats::UpdateMax(stats->best_reset_chain, resetChainLen);
                     if (resetChainLen == 2) {
                         stats->multi_resets_2.fetch_add(1, std::memory_order_relaxed);
+                        epGate[GM_MULTI2] = true;
                         stats->RecordMilestone("first_double_reset_chain", "{\"resets\":2}");
                     } else if (resetChainLen == 3) {
                         stats->multi_resets_3.fetch_add(1, std::memory_order_relaxed);
+                        epGate[GM_MULTI3] = true;
                         stats->RecordMilestone("first_triple_reset_chain", "{\"resets\":3}");
                     } else if (resetChainLen >= 4) {
                         stats->multi_resets_4.fetch_add(1, std::memory_order_relaxed);
+                        epGate[GM_MULTI4] = true;
                         stats->RecordMilestone("first_quad_reset_chain", "{\"resets\":" + std::to_string(resetChainLen) + "}");
                     }
                 }
@@ -989,6 +1367,7 @@ public:
                 lastMechanicStep = stepCount;
 
                 if (stats) {
+                    epGate[flipWasFromGround ? GM_MUSTY_GROUND : GM_MUSTY_AIR] = true;
                     if (flipWasFromGround) stats->musty_ground.fetch_add(1, std::memory_order_relaxed);
                     else stats->musty_air.fetch_add(1, std::memory_order_relaxed);
                     stats->RecordMilestone("first_musty", flipWasFromGround ? "{\"origin\":\"ground\"}" : "{\"origin\":\"air\"}");
@@ -1002,6 +1381,7 @@ public:
                 if (flipWasFromReset && ((stepCount - resetGainStep) * dt <= 2.2f)) {
                     if (stats) {
                         stats->arsenal_mustys.fetch_add(1, std::memory_order_relaxed);
+                        epGate[GM_ARSENAL] = true;
                         stats->RecordMilestone("first_arsenal_musty", "{\"ball_speed\":" + std::to_string((int)bSpeed) + "}");
                     }
                     if (stage >= 3 && cfg.w_arsenal_musty_hook > 0.0f) {
@@ -1065,6 +1445,10 @@ public:
             std::min(prevBallPos.z, bPos.z) < 190.0f) {
             ballTouchedGroundSinceAir = true;
         }
+        if (ballTouchedGroundSinceAir && !gateBounceSeen) {
+            gateBounceSeen = true;
+            closeChain = 0;
+        }
         if (ballWasAirborne && bPos.z <= 112.0f && !groundPenaltyPaid && !state.goalScored) {
             groundPenaltyPaid = true;
             rPen += cfg.w_ball_ground;
@@ -1110,8 +1494,21 @@ public:
                 float sinceFinal = (lastTouchStep >= 0) ? (float)(stepCount - lastTouchStep) * dt : -1.0f;
                 bool clean = IsNoBounceDribbleGoal(true, ballTouchedGroundSinceAir, curChainLen, sinceFinal);
                 if (clean) cleanDribbleGoal = true;
+                float actualPlacement = CrossingPlacement(crossX, crossZ);
+                if (!gateGoalRecorded) {
+                    gateGoalRecorded = true;
+                    gateGoalPlacement = (int64_t)std::llround(actualPlacement * 1000.0f);
+                    bool noBounceGoal = !ballTouchedGroundSinceAir && lastTouchControlledAir &&
+                        closeChain >= 2 && sinceFinal >= 0.0f && sinceFinal <= 3.5f;
+                    bool wellPlaced = actualPlacement >= cfg.gate_b_placement && !prevTouchWasWeak;
+                    epGate[GM_NOBOUNCE] = noBounceGoal;
+                    epGate[GM_GOOD_PLACEMENT] = wellPlaced;
+                    epGate[GM_NOBOUNCE_PLACED] = noBounceGoal && wellPlaced;
+                    epGate[GM_NOBOUNCE_OR_PLACED] = noBounceGoal || wellPlaced;
+                }
                 if (!noBounceBonusPaid) {
-                    float nb = NoBounceDribbleGoalBonus(cfg, stage, clean, prevTouchWasWeak, curChainLen, CrossingPlacement(crossX, crossZ));
+                    bool closeClean = clean && closeChain >= 3;
+                    float nb = NoBounceDribbleGoalBonus(cfg, stage, closeClean, prevTouchWasWeak, closeChain, actualPlacement);
                     if (nb > 0.0f) {
                         noBounceBonusPaid = true;
                         ep_r_no_bounce += nb;

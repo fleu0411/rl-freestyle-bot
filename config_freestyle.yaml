@@ -41,6 +41,42 @@ training:
   policy_layer_sizes: [512, 512]
   critic_layer_sizes: [512, 512]
 
+# Curriculum gates. Rates are fractions of ALL completed training attempts.
+# WallFreestyleTrainer reads this section directly at startup.
+curriculum_gates:
+  auto_advance: true
+  rolling_window_steps: 40000000
+  min_observed_steps: 20000000
+  check_interval_steps: 10000000
+  min_episodes: 500
+  required_checks: 3
+  required_span_steps: 20000000
+  min_steps_stage_a: 40000000       # Total training steps
+  min_steps_stage_b: 120000000      # Steps spent in stage B
+  min_steps_stage_c: 400000000      # Steps spent in stage C
+
+  a_controlled_touch: 0.70          # At least one controlled air touch
+  a_two_close_touches: 0.70         # 2+ controlled touches keeping the ball close
+  b_chain5: 0.70                    # Close controlled air dribble of 5+ touches
+  b_nobounce_goal: 0.70
+  b_placement: 0.50
+  # nobounce_and_average_placement: no-bounce goal rate + average placement of those goals
+  # nobounce_and_each_placed: each counted goal is no-bounce and has placement >= b_placement
+  # nobounce_or_placed: goal is no-bounce or has placement >= b_placement
+  b_goal_mode: nobounce_and_average_placement
+  c_reset_touch: 0.70
+  c_nobounce_goal: 0.70
+  d_advanced_move: 0.70             # Reporting only; stage D is final
+
+  close_distance: 380.0             # Existing air-dribble chain proximity gate (uu)
+  chain_max_touch_interval: 1.15    # Seconds between chain touches
+  lost_ball_distance: 650.0         # Existing proximity limit between touches (uu)
+  a_close_chain_touches: 2
+  b_close_chain_touches: 5
+  long_chain_cap: 10
+  long_close_chain_reward: 1.75
+  no_bounce_dribble_goal_reward: 12.0
+
 rlbot:
   agent_id: fleu0411/rl-wall-freestyle-bot
   deterministic: true

@@ -71,15 +71,18 @@ EnvCreateResult EnvCreateFunc(int index) {
     result.arena = arena;
     result.actionParser = new DefaultAction();
     result.obsBuilder = new PaddedDefaultObs();
-    result.stateSetter = new WallFreestyleStateSetter(seed, &g_stats.curriculum_stage);
+    auto* setter = new WallFreestyleStateSetter(seed, &g_stats.curriculum_stage);
+    result.stateSetter = setter;
     result.terminalConditions = {
         new GoalScoreCondition(),
         new BallHitGroundCondition(112.0f, 240.0f, 1.4f),
         new CarLandedNoTouchCondition(1.5f),
         new GameTimeoutCondition(9.0f),
     };
+    auto* reward = new WallFreestyleRewardSystem(g_wfCfg, &g_stats);
+    reward->startVariantPtr = &setter->current_variant;
     result.rewards = {
-        { new WallFreestyleRewardSystem(g_wfCfg, &g_stats), 1.0f }
+        { reward, 1.0f }
     };
     return result;
 }
@@ -168,7 +171,23 @@ int main(int argc, char* argv[]) {
 
     if (std::filesystem::exists(configPath)) {
         g_cfg.LoadFromYaml(configPath);
+    } else {
+        std::cerr << "Config file not found: " << configPath << "; using default curriculum gates." << std::endl;
     }
+    try {
+        if (std::filesystem::exists(configPath)) LoadWallCurriculumConfig(configPath, g_wfCfg);
+    } catch (const std::exception& e) {
+        std::cerr << "Invalid curriculum config: " << e.what() << std::endl;
+        return 1;
+    }
+    g_stats.stats_cfg = g_wfCfg;
+    g_stats.active_rolling_window = g_wfCfg.rolling_window_steps;
+    std::cout << "[Curriculum] Gates: A " << g_wfCfg.gate_a1_rate << "/" << g_wfCfg.gate_a2_rate
+              << ", B chain " << g_wfCfg.gate_b_chain5_rate << " goal " << g_wfCfg.gate_b_nobounce_goal_rate
+              << " placement " << g_wfCfg.gate_b_placement
+              << ", C reset " << g_wfCfg.gate_c_reset_touch_rate << " goal " << g_wfCfg.gate_c_nobounce_goal_rate
+              << "; " << g_wfCfg.gate_required_checks << " checks spanning " << g_wfCfg.gate_required_span
+              << " steps; window " << g_wfCfg.rolling_window_steps << std::endl;
     if (!meshesOverride.empty()) g_cfg.collision_meshes = meshesOverride;
     g_cfg.checkpoints_dir = ckptOverride;
     g_cfg.data_dir = dataOverride;
@@ -268,6 +287,8 @@ int main(int argc, char* argv[]) {
                   << " (entered at " << g_stats.stage_enter_ts << " timesteps)\n";
     }
 
+    // Start the rolling window at the resume point so initial episodes are included.
+    g_stats.GetRolling(g_startTs, g_wfCfg.rolling_window_steps);
     learner->Start();
     delete learner;
     return 0;
