@@ -171,26 +171,27 @@ struct WallFreestyleStats {
     std::atomic<int64_t> musty_air{0};
     std::atomic<int64_t> musty_ground{0};
 
-    // Floating accumulators (mutex-protected for clean snapshots)
-    std::mutex acc_mutex;
-    double ep_len_sum_s = 0.0;
-    double shot_placement_sum = 0.0;
-    double shot_speed_sum = 0.0;
-    int64_t shot_samples = 0;
-    double goal_placement_sum = 0.0;
-    double goal_speed_sum = 0.0;
-    int64_t goal_samples = 0;
+    // Lock-free atomic fixed-point (*1000) accumulators (zero mutex contention across 64 threads)
+    std::mutex acc_mutex; // Only used in WriteStats (once per ~1M steps)
+    std::atomic<int64_t> ep_len_ms_sum{0};
+    std::atomic<int64_t> shot_placement_milli{0};
+    std::atomic<int64_t> shot_speed_milli{0};
+    std::atomic<int64_t> shot_samples{0};
+    std::atomic<int64_t> goal_placement_milli{0};
+    std::atomic<int64_t> goal_speed_milli{0};
+    std::atomic<int64_t> goal_samples{0};
 
-    // Reward term sums (to verify no single exploit term dominates)
-    double rew_air_touch = 0.0;
-    double rew_air_proximity = 0.0;
-    double rew_air_dribble_chain = 0.0;
-    double rew_ball_to_net_air = 0.0;
-    double rew_shot_quality = 0.0;
-    double rew_goal = 0.0;
-    double rew_flip_reset = 0.0;
-    double rew_musty = 0.0;
-    double rew_penalties = 0.0;
+    // Reward term sums (*1000 fixed-point, flushed once per episode)
+    std::atomic<int64_t> rew_air_touch_milli{0};
+    std::atomic<int64_t> rew_air_proximity_milli{0};
+    std::atomic<int64_t> rew_air_dribble_chain_milli{0};
+    std::atomic<int64_t> rew_ball_to_net_air_milli{0};
+    std::atomic<int64_t> rew_shot_quality_milli{0};
+    std::atomic<int64_t> rew_goal_milli{0};
+    std::atomic<int64_t> rew_flip_reset_milli{0};
+    std::atomic<int64_t> rew_musty_milli{0};
+    std::atomic<int64_t> rew_penalties_milli{0};
+    std::atomic<int64_t> atomic_chain_record{1};
 
     // Milestone "firsts" & consistency tracking -> data_freestyle/milestones.jsonl
     std::filesystem::path data_dir;
@@ -222,9 +223,11 @@ struct WallFreestyleStats {
 
     void MaybeRecordChainRecord(int64_t chainLen) {
         if (chainLen < 3) return;
+        if (chainLen < atomic_chain_record.load(std::memory_order_relaxed) + 2) return;
         std::lock_guard<std::mutex> lock(milestone_mutex);
         if (chainLen >= last_logged_chain_record + 2) {
             last_logged_chain_record = chainLen;
+            atomic_chain_record.store(chainLen, std::memory_order_relaxed);
             if (data_dir.empty()) return;
             std::filesystem::create_directories(data_dir);
             auto now = std::chrono::system_clock::now();
@@ -335,15 +338,17 @@ struct WallFreestyleStats {
         int64_t maxChain = max_air_dribble_chain.load(std::memory_order_relaxed);
         double resetsPerEp = (double)total_flip_resets.load(std::memory_order_relaxed) / (double)eps;
         double resetFollowPerEp = (double)total_flip_reset_followups.load(std::memory_order_relaxed) / (double)eps;
-        double avgEpLen = ep_len_sum_s / (double)eps;
+        double avgEpLen = ((double)ep_len_ms_sum.load(std::memory_order_relaxed) / 1000.0) / (double)eps;
         int64_t gChain = goals_off_chains.load(std::memory_order_relaxed);
         int64_t gTotal = total_goals.load(std::memory_order_relaxed);
         int64_t gMech = mechanic_goals.load(std::memory_order_relaxed);
 
-        double avgShotPlace = (shot_samples > 0) ? (shot_placement_sum / (double)shot_samples) : 0.0;
-        double avgShotSpeed = (shot_samples > 0) ? (shot_speed_sum / (double)shot_samples) : 0.0;
-        double avgGoalPlace = (goal_samples > 0) ? (goal_placement_sum / (double)goal_samples) : 0.0;
-        double avgGoalSpeed = (goal_samples > 0) ? (goal_speed_sum / (double)goal_samples) : 0.0;
+        int64_t sSamp = shot_samples.load(std::memory_order_relaxed);
+        int64_t gSamp = goal_samples.load(std::memory_order_relaxed);
+        double avgShotPlace = (sSamp > 0) ? (((double)shot_placement_milli.load(std::memory_order_relaxed) / 1000.0) / (double)sSamp) : 0.0;
+        double avgShotSpeed = (sSamp > 0) ? (((double)shot_speed_milli.load(std::memory_order_relaxed) / 1000.0) / (double)sSamp) : 0.0;
+        double avgGoalPlace = (gSamp > 0) ? (((double)goal_placement_milli.load(std::memory_order_relaxed) / 1000.0) / (double)gSamp) : 0.0;
+        double avgGoalSpeed = (gSamp > 0) ? (((double)goal_speed_milli.load(std::memory_order_relaxed) / 1000.0) / (double)gSamp) : 0.0;
 
         auto now = std::chrono::system_clock::now();
         std::time_t nowT = std::chrono::system_clock::to_time_t(now);
@@ -388,15 +393,15 @@ struct WallFreestyleStats {
            << "\"musty_ground_per_m\":" << ((double)musty_ground.load(std::memory_order_relaxed) / mSteps) << ","
            << "\"latest_checkpoint\":\"" << latestCkpt << "\","
            << "\"reward_terms\":{"
-               << "\"air_touch\":" << std::setprecision(3) << (rew_air_touch / (double)eps) << ","
-               << "\"air_proximity\":" << (rew_air_proximity / (double)eps) << ","
-               << "\"air_dribble_chain\":" << (rew_air_dribble_chain / (double)eps) << ","
-               << "\"ball_to_net_air\":" << (rew_ball_to_net_air / (double)eps) << ","
-               << "\"shot_quality\":" << (rew_shot_quality / (double)eps) << ","
-               << "\"goal\":" << (rew_goal / (double)eps) << ","
-               << "\"flip_reset\":" << (rew_flip_reset / (double)eps) << ","
-               << "\"musty\":" << (rew_musty / (double)eps) << ","
-               << "\"penalties\":" << (rew_penalties / (double)eps)
+               << "\"air_touch\":" << std::setprecision(3) << (((double)rew_air_touch_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"air_proximity\":" << (((double)rew_air_proximity_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"air_dribble_chain\":" << (((double)rew_air_dribble_chain_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"ball_to_net_air\":" << (((double)rew_ball_to_net_air_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"shot_quality\":" << (((double)rew_shot_quality_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"goal\":" << (((double)rew_goal_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"flip_reset\":" << (((double)rew_flip_reset_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"musty\":" << (((double)rew_musty_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps) << ","
+               << "\"penalties\":" << (((double)rew_penalties_milli.load(std::memory_order_relaxed) / 1000.0) / (double)eps)
            << "}"
            << "}";
 
@@ -471,6 +476,8 @@ public:
     bool lastTouchWasMusty = false;
     int lastMechanicStep = -999;
     ShotPrediction lastBallisticShot{};
+    float ep_r_air_touch = 0.0f, ep_r_air_prox = 0.0f, ep_r_chain = 0.0f, ep_r_ball_net = 0.0f;
+    float ep_r_shot = 0.0f, ep_r_goal = 0.0f, ep_r_reset = 0.0f, ep_r_musty = 0.0f, ep_r_pen = 0.0f;
 
     WallFreestyleRewardSystem(const WallFreestyleConfig& c, WallFreestyleStats* st)
         : cfg(c), stats(st) {}
@@ -481,8 +488,16 @@ public:
         stats->total_air_touches.fetch_add(epAirTouches, std::memory_order_relaxed);
         stats->total_chain_sum.fetch_add(bestChainEp, std::memory_order_relaxed);
         WallFreestyleStats::UpdateMax(stats->max_air_dribble_chain, bestChainEp);
-        std::lock_guard<std::mutex> lock(stats->acc_mutex);
-        stats->ep_len_sum_s += (double)elapsed;
+        stats->ep_len_ms_sum.fetch_add((int64_t)(elapsed * 1000.0f), std::memory_order_relaxed);
+        stats->rew_air_touch_milli.fetch_add((int64_t)(ep_r_air_touch * 1000.0f), std::memory_order_relaxed);
+        stats->rew_air_proximity_milli.fetch_add((int64_t)(ep_r_air_prox * 1000.0f), std::memory_order_relaxed);
+        stats->rew_air_dribble_chain_milli.fetch_add((int64_t)(ep_r_chain * 1000.0f), std::memory_order_relaxed);
+        stats->rew_ball_to_net_air_milli.fetch_add((int64_t)(ep_r_ball_net * 1000.0f), std::memory_order_relaxed);
+        stats->rew_shot_quality_milli.fetch_add((int64_t)(ep_r_shot * 1000.0f), std::memory_order_relaxed);
+        stats->rew_goal_milli.fetch_add((int64_t)(ep_r_goal * 1000.0f), std::memory_order_relaxed);
+        stats->rew_flip_reset_milli.fetch_add((int64_t)(ep_r_reset * 1000.0f), std::memory_order_relaxed);
+        stats->rew_musty_milli.fetch_add((int64_t)(ep_r_musty * 1000.0f), std::memory_order_relaxed);
+        stats->rew_penalties_milli.fetch_add((int64_t)(ep_r_pen * 1000.0f), std::memory_order_relaxed);
     }
 
     void Reset(const RLGC::GameState& initialState) override {
@@ -521,6 +536,8 @@ public:
         lastTouchWasMusty = false;
         lastMechanicStep = -999;
         lastBallisticShot = ShotPrediction{};
+        ep_r_air_touch = ep_r_air_prox = ep_r_chain = ep_r_ball_net = 0.0f;
+        ep_r_shot = ep_r_goal = ep_r_reset = ep_r_musty = ep_r_pen = 0.0f;
 
         prevBallVel = initialState.ball.vel;
         if (!initialState.players.empty()) {
@@ -837,20 +854,18 @@ public:
                         rShot += cfg.w_shot_on_target * quality;
                         if (stats) {
                             stats->shots_on_target.fetch_add(1, std::memory_order_relaxed);
-                            std::lock_guard<std::mutex> lock(stats->acc_mutex);
-                            stats->shot_placement_sum += (double)pred.placementScore;
-                            stats->shot_speed_sum += (double)pred.speed;
-                            stats->shot_samples++;
+                            stats->shot_placement_milli.fetch_add((int64_t)(pred.placementScore * 1000.0f), std::memory_order_relaxed);
+                            stats->shot_speed_milli.fetch_add((int64_t)(pred.speed * 1000.0f), std::memory_order_relaxed);
+                            stats->shot_samples.fetch_add(1, std::memory_order_relaxed);
                         }
                     } else if (pred.nearMiss) {
                         shotRewardPaidEp = true;
                         rShot += cfg.w_shot_near_miss * (0.4f + 0.6f * pred.placementScore);
                         if (stats) {
                             stats->shots_near_miss.fetch_add(1, std::memory_order_relaxed);
-                            std::lock_guard<std::mutex> lock(stats->acc_mutex);
-                            stats->shot_placement_sum += (double)pred.placementScore;
-                            stats->shot_speed_sum += (double)pred.speed;
-                            stats->shot_samples++;
+                            stats->shot_placement_milli.fetch_add((int64_t)(pred.placementScore * 1000.0f), std::memory_order_relaxed);
+                            stats->shot_speed_milli.fetch_add((int64_t)(pred.speed * 1000.0f), std::memory_order_relaxed);
+                            stats->shot_samples.fetch_add(1, std::memory_order_relaxed);
                         }
                     }
                 }
@@ -921,28 +936,22 @@ public:
                             "{\"placement\":" + std::to_string(goalPred.placementScore) + ",\"speed\":" + std::to_string((int)goalPred.speed) + "}");
                     }
                     if (isMechGoal) stats->mechanic_goals.fetch_add(1, std::memory_order_relaxed);
-                    std::lock_guard<std::mutex> lock(stats->acc_mutex);
-                    stats->goal_placement_sum += (double)goalPred.placementScore;
-                    stats->goal_speed_sum += (double)goalPred.speed;
-                    stats->goal_samples++;
+                    stats->goal_placement_milli.fetch_add((int64_t)(goalPred.placementScore * 1000.0f), std::memory_order_relaxed);
+                    stats->goal_speed_milli.fetch_add((int64_t)(goalPred.speed * 1000.0f), std::memory_order_relaxed);
+                    stats->goal_samples.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
 
-        if (stats && (rAirTouch != 0 || rAirProx != 0 || rChain != 0 || rBallNet != 0 || rShot != 0 || rGoal != 0 || rReset != 0 || rMusty != 0 || rPen != 0)) {
-            if ((stepCount & 3) == 0 || rGoal != 0 || rReset != 0 || rMusty != 0 || rShot != 0 || isFinal) {
-                std::lock_guard<std::mutex> lock(stats->acc_mutex);
-                stats->rew_air_touch += rAirTouch;
-                stats->rew_air_proximity += rAirProx;
-                stats->rew_air_dribble_chain += rChain;
-                stats->rew_ball_to_net_air += rBallNet;
-                stats->rew_shot_quality += rShot;
-                stats->rew_goal += rGoal;
-                stats->rew_flip_reset += rReset;
-                stats->rew_musty += rMusty;
-                stats->rew_penalties += rPen;
-            }
-        }
+        ep_r_air_touch += rAirTouch;
+        ep_r_air_prox += rAirProx;
+        ep_r_chain += rChain;
+        ep_r_ball_net += rBallNet;
+        ep_r_shot += rShot;
+        ep_r_goal += rGoal;
+        ep_r_reset += rReset;
+        ep_r_musty += rMusty;
+        ep_r_pen += rPen;
 
         prevHasFlip = nowHasFlip;
         prevOnWall = onWall;

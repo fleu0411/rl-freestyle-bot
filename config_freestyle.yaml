@@ -15,11 +15,11 @@ environment:
 
 training:
   device: cuda
-  num_games: 1024
+  num_games: 2048
   num_threads: 64
-  ts_per_iteration: 200000
-  ppo_batch_size: 200000
-  ppo_minibatch_size: 50000
+  ts_per_iteration: 300000
+  ppo_batch_size: 300000
+  ppo_minibatch_size: 75000
   ppo_epochs: 2
   ppo_ent_coef: 0.012
   ppo_clip_range: 0.2
