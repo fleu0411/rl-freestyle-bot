@@ -216,10 +216,7 @@ public:
             }
             float opp_term = opp_cnt > 0 ? (opp_sum / (float)opp_cnt) : 0.0f;
             final_rewards[i] = raw_total[i] - zs_weight * opp_term;
-            if (stats) {
-                stats->AddAtomicDouble(stats->reward_sum, (double)final_rewards[i]);
-                stats->reward_samples.fetch_add(1, std::memory_order_relaxed);
-            }
+
         }
         return final_rewards;
     }

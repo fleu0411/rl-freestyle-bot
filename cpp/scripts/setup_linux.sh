@@ -65,10 +65,15 @@ fi
 
 echo "=== [4/4] Building FreestyleTrainer + unit tests (Release) ==="
 mkdir -p "$BUILD_DIR"
+EXTRA_CMAKE_ARGS=()
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi >/dev/null 2>&1 && [ "$FORCE_CPU" -eq 0 ]; then
+    EXTRA_CMAKE_ARGS+=(-DTORCH_CUDA_ARCH_LIST="7.5;8.0;8.6;8.9;9.0")
+fi
 cmake -G Ninja -S "$CPP_DIR" -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_PREFIX_PATH="$LIBTORCH_DIR" \
-    -DGIGALEARN_DIR="$GIGA_DIR"
+    -DGIGALEARN_DIR="$GIGA_DIR" \
+    "${EXTRA_CMAKE_ARGS[@]}"
 ninja -C "$BUILD_DIR" -j"$(nproc)"
 
 echo ""

@@ -66,7 +66,7 @@ static GameState MakeState(Vec ballPos, Vec ballVel, std::vector<Player> players
 
 static void TestConfigLoading() {
     KitConfig cfg;
-    bool loaded = cfg.LoadFromYaml("/workspace/rl-freestyle-bot/config.yaml");
+    bool loaded = cfg.LoadFromYaml("config.yaml");
     CHECK(loaded, "config.yaml loads cleanly");
     CHECK(std::fabs(cfg.GetWeight("goal_scored") - 12.0f) < 1e-4f, "goal_scored weight == 12.0");
     CHECK(std::fabs(cfg.GetWeight("empty_wall_jump") - (-0.25f)) < 1e-4f, "empty_wall_jump weight == -0.25");
