@@ -9,6 +9,7 @@ import argparse
 import functools
 import os
 import sys
+import webbrowser
 from pathlib import Path
 
 from src.checkpoint_utils import find_latest_checkpoint
@@ -146,7 +147,6 @@ def main() -> None:
             # The desktop app may be serving the dashboard. Take over if the app closes.
             import threading
             import time
-            import webbrowser
 
             def keep_dashboard():
                 while True:

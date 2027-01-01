@@ -83,6 +83,14 @@ class FreestyleMetricsLogger(MetricsLogger):
     def __init_extra(self):
         self.extra_totals = {k: 0 for k in EXTRA_KEYS}
 
+    def __getstate__(self) -> Dict[str, Any]:
+        # Workers only collect events. Keep their copy small because rlgym-ppo
+        # sends the initialization message through a 4096-byte datagram buffer.
+        return {}
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+
     def _collect_metrics(self, game_state: GameState) -> list:
         # Only count events emitted by the same reward detector that trains the bot.
         # The buffer survives the automatic reset that occurs before collection on a terminal step.

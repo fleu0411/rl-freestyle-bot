@@ -28,7 +28,12 @@ def has_collision_meshes(mesh_dir: Path) -> bool:
 
 def init_rocketsim(mesh_dir: Path) -> None:
     """Initialize RocketSim with the given collision_meshes directory."""
-    import rocketsim as rsim
+    try:
+        import rocketsim as rsim
+    except ModuleNotFoundError as exc:
+        if exc.name != 'rocketsim':
+            raise
+        import RocketSim as rsim
 
     if not has_collision_meshes(mesh_dir):
         raise FileNotFoundError(

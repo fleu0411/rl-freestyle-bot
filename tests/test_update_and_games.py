@@ -180,3 +180,24 @@ def test_games_counted_once_and_saved_across_resume(tmp_path):
 
     finally:
         env.close()
+
+
+def test_worker_initialization_fits_datagram_limit(tmp_path):
+    import functools
+    import pickle
+    from train import _env_factory
+
+    cfg = load_config()
+    logger = FreestyleMetricsLogger(cfg, tmp_path / "data", tmp_path / "checkpoints")
+    factory = functools.partial(_env_factory, str(ROOT / "config.yaml"), None, True)
+    data = pickle.dumps(("initialization_data", factory, logger.collect_metrics))
+    assert len(data) < 4096
+    _, _, collector = pickle.loads(data)
+    env = build_rlgym_env(cfg, forced_stage=1, use_mock_sim=True)
+    try:
+        event_bus.consume()
+        event_bus.publish_game({"scenario": "kickoff", "curriculum_stage": 1}, False)
+        values = collector(env.rlgym_env.state)
+        assert len(values) > 0
+    finally:
+        env.close()

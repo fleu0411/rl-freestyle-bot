@@ -98,7 +98,7 @@ def main() -> None:
 
     if cooked is None:
         print("ERROR: Could not locate Rocket League's TAGame\\CookedPCConsole directory.")
-        print("Pass it manually with: python scripts/dump_meshes.py --rl-path "C:\Path\To\rocketleague"")
+        print('Pass it manually with: python scripts/dump_meshes.py --rl-path "C:\\Path\\To\\rocketleague"')
         sys.exit(1)
 
     print(f"Found Rocket League CookedPCConsole: {cooked}")
