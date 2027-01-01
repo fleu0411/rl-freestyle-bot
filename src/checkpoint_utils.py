@@ -17,6 +17,7 @@ class CheckpointInfo:
     timesteps: int
     policy_path: Path
     bookkeeping: Dict[str, Any]
+    backend: str = "rlgym-ppo"
 
 
 def list_checkpoints(checkpoints_root: str | Path) -> List[CheckpointInfo]:
@@ -43,6 +44,21 @@ def list_checkpoints(checkpoints_root: str | Path) -> List[CheckpointInfo]:
         if ts == 0 and ckpt_dir.name.isdigit():
             ts = int(ckpt_dir.name)
         found.append(CheckpointInfo(path=ckpt_dir, timesteps=ts, policy_path=policy_file, bookkeeping=bk))
+
+    for policy_file in root.rglob("POLICY.lt"):
+        ckpt_dir = policy_file.parent
+        stats_file = ckpt_dir / "RUNNING_STATS.json"
+        bk: Dict[str, Any] = {}
+        ts = 0
+        if stats_file.exists():
+            try:
+                bk = json.loads(stats_file.read_text(encoding="utf-8"))
+                ts = int(bk.get("total_timesteps", 0))
+            except Exception:
+                ts = 0
+        if ts == 0 and ckpt_dir.name.isdigit():
+            ts = int(ckpt_dir.name)
+        found.append(CheckpointInfo(path=ckpt_dir, timesteps=ts, policy_path=policy_file, bookkeeping=bk, backend="gigalearncpp"))
 
     found.sort(key=lambda c: (c.timesteps, str(c.path)))
     return found

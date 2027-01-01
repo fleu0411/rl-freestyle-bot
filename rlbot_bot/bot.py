@@ -24,6 +24,11 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.checkpoint_utils import PolicyRunner, find_latest_checkpoint
+from src.gigalearn_inference import (
+    GigaLearnPolicyRunner,
+    build_rlgc_default_obs,
+    get_rlgc_action_mask,
+)
 from src.config import load_config, resolve_project_path
 from src.obs_action import build_obs_builder, get_lookup_table
 
@@ -250,6 +255,10 @@ class FreestyleRLBot(Bot):
         self.checkpoints_dir = resolve_project_path(
             self.cfg.get("paths", {}).get("checkpoints_dir", "checkpoints")
         )
+        self.checkpoints_cpp_dir = resolve_project_path(
+            self.cfg.get("paths", {}).get("checkpoints_cpp_dir", "checkpoints_cpp")
+        )
+        self.prev_action_vec = np.zeros(8, dtype=np.float32)
 
         self.runner: Optional[PolicyRunner] = None
         self.loaded_ckpt_path: Optional[Path] = None
@@ -265,7 +274,7 @@ class FreestyleRLBot(Bot):
         if not force and (now - self.last_reload_check) < self.reload_interval:
             return
         self.last_reload_check = now
-        latest = find_latest_checkpoint(self.checkpoints_dir)
+        latest = find_latest_checkpoint(self.checkpoints_cpp_dir) or find_latest_checkpoint(self.checkpoints_dir)
         if latest is None:
             if force:
                 print(
@@ -276,7 +285,10 @@ class FreestyleRLBot(Bot):
         if self.loaded_ckpt_path == latest.path:
             return
         try:
-            self.runner = PolicyRunner(latest, device="cpu", deterministic=self.deterministic)
+            if latest.backend == "gigalearncpp":
+                self.runner = GigaLearnPolicyRunner(latest.path, device="cpu", deterministic=self.deterministic)
+            else:
+                self.runner = PolicyRunner(latest, device="cpu", deterministic=self.deterministic)
             self.loaded_ckpt_path = latest.path
             print(f"[FreestyleRL] Loaded checkpoint: {latest.path} ({latest.timesteps:,} steps)")
         except Exception as exc:
@@ -296,16 +308,26 @@ class FreestyleRLBot(Bot):
         self.last_action_frame = frame
 
         gs = packet_to_game_state(packet, self.converter)
-        obs = self.obs_builder._build_obs(self.index, gs, {})
-        if obs.shape[0] != self.runner.obs_dim:
-            # Pad or trim gracefully if playing a different team size than trained on
-            fixed = np.zeros(self.runner.obs_dim, dtype=np.float32)
-            n = min(obs.shape[0], self.runner.obs_dim)
-            fixed[:n] = obs[:n]
-            obs = fixed
-
-        action_idx = self.runner.act(obs)
-        action_vec = self.lookup_table[action_idx]
+        if isinstance(self.runner, GigaLearnPolicyRunner):
+            obs = build_rlgc_default_obs(self.index, gs, prev_action=self.prev_action_vec)
+            if obs.shape[0] != self.runner.obs_dim:
+                fixed = np.zeros(self.runner.obs_dim, dtype=np.float32)
+                n = min(obs.shape[0], self.runner.obs_dim)
+                fixed[:n] = obs[:n]
+                obs = fixed
+            mask = get_rlgc_action_mask(gs.cars[self.index], self.runner.action_masks)
+            action_idx = self.runner.act(obs, action_mask=mask)
+            action_vec = self.runner.lookup_table[action_idx]
+            self.prev_action_vec = np.asarray(action_vec, dtype=np.float32).copy()
+        else:
+            obs = self.obs_builder._build_obs(self.index, gs, {})
+            if obs.shape[0] != self.runner.obs_dim:
+                fixed = np.zeros(self.runner.obs_dim, dtype=np.float32)
+                n = min(obs.shape[0], self.runner.obs_dim)
+                fixed[:n] = obs[:n]
+                obs = fixed
+            action_idx = self.runner.act(obs)
+            action_vec = self.lookup_table[action_idx]
         self.current_controls = action_vector_to_controller(action_vec)
         return self.current_controls
 

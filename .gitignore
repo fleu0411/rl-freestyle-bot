@@ -8,3 +8,6 @@ data/
 tools/
 wandb/
 *.zip
+checkpoints_cpp/
+cpp/build/
+cpp/third_party/
