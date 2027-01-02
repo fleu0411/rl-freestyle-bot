@@ -1,0 +1,405 @@
+diff --git a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/ExperienceBuffer.cpp b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/ExperienceBuffer.cpp
+index f0dffc4..d903d50 100644
+--- a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/ExperienceBuffer.cpp
++++ b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/ExperienceBuffer.cpp
+@@ -9,8 +9,9 @@ GGL::ExperienceBuffer::ExperienceBuffer(int seed, torch::Device device) :
+ 
+ GGL::ExperienceTensors GGL::ExperienceBuffer::_GetSamples(const int64_t* indices, size_t size) const {
+ 
+-	// TODO: Slow, use blob
+-	Tensor tIndices = torch::tensor(IList(indices, indices + size));
++	Tensor tIndices = torch::from_blob(const_cast<int64_t*>(indices), { (int64_t)size }, torch::kInt64);
++	if (data.states.defined() && data.states.device() != tIndices.device())
++		tIndices = tIndices.to(data.states.device());
+ 
+ 	ExperienceTensors result;
+ 	auto fnSlice = [=](torch::Tensor t) -> torch::Tensor {
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+index 3403450..5b9805d 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+@@ -1,3 +1,5 @@
++#include <cstring>
++#include <atomic>
+ #include "Learner.h"
+ 
+ #include <GigaLearnCPP/PPO/PPOLearner.h>
+@@ -143,6 +145,19 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
+ 		versionMgr->LoadVersions(models, totalTimesteps);
+ 	}
+ 
++	// Optional frozen external opponent (e.g. the original Nexto) loaded from FROZEN_OPPONENT_DIR.
++	// Used as the opponent in FROZEN_OPPONENT_CHANCE of games (env vars), independent of old versions.
++	if (!config.renderMode) {
++		const char* frozenDir = std::getenv("FROZEN_OPPONENT_DIR");
++		const char* frozenChanceStr = std::getenv("FROZEN_OPPONENT_CHANCE");
++		if (frozenDir && std::filesystem::exists(std::filesystem::path(frozenDir) / "POLICY.lt")) {
++			frozenOpponent = new PolicyVersion{ 0, ppo->GetPolicyModels().CloneAll() };
++			frozenOpponent->models.Load(frozenDir, true, false); // exported Nexto baseline has POLICY.lt only
++			frozenOpponentChance = frozenChanceStr ? std::stof(frozenChanceStr) : 0.25f;
++			RG_LOG("Frozen opponent loaded from " << frozenDir << " (chance " << frozenOpponentChance << ")");
++		}
++	}
++
+ 	if (config.sendMetrics && !config.renderMode) {
+ 		if (!runID.empty())
+ 			RG_LOG("\tRun ID: " << runID);
+@@ -475,7 +490,7 @@ void GGL::Learner::Start() {
+ 		std::thread keyPressThread;
+ 		StartQuitKeyThread(saveQueued, keyPressThread);
+ 
+-		ExperienceBuffer experience = ExperienceBuffer(config.randomSeed, torch::kCPU);
++		ExperienceBuffer experience = ExperienceBuffer(config.randomSeed, ppo->device);
+ 
+ 		int numPlayers = envSet->state.numPlayers;
+ 
+@@ -486,17 +501,32 @@ void GGL::Learner::Start() {
+ 			std::vector<int32_t> actions;
+ 
+ 			void Clear() {
+-				*this = Trajectory();
++				states.clear();
++				nextStates.clear();
++				rewards.clear();
++				logProbs.clear();
++				actionMasks.clear();
++				terminals.clear();
++				actions.clear();
++			}
++
++			void Reserve(size_t steps, size_t obsSz, size_t actSz) {
++				states.reserve(steps * obsSz);
++				rewards.reserve(steps);
++				logProbs.reserve(steps);
++				actionMasks.reserve(steps * actSz);
++				terminals.reserve(steps);
++				actions.reserve(steps);
+ 			}
+ 
+ 			void Append(const Trajectory& other) {
+-				states += other.states;
+-				nextStates += other.nextStates;
+-				rewards += other.rewards;
+-				logProbs += other.logProbs;
+-				actionMasks += other.actionMasks;
+-				terminals += other.terminals;
+-				actions += other.actions;
++				states.insert(states.end(), other.states.begin(), other.states.end());
++				nextStates.insert(nextStates.end(), other.nextStates.begin(), other.nextStates.end());
++				rewards.insert(rewards.end(), other.rewards.begin(), other.rewards.end());
++				logProbs.insert(logProbs.end(), other.logProbs.begin(), other.logProbs.end());
++				actionMasks.insert(actionMasks.end(), other.actionMasks.begin(), other.actionMasks.end());
++				terminals.insert(terminals.end(), other.terminals.begin(), other.terminals.end());
++				actions.insert(actions.end(), other.actions.begin(), other.actions.end());
+ 			}
+ 
+ 			size_t Length() const {
+@@ -505,6 +535,18 @@ void GGL::Learner::Start() {
+ 		};
+ 
+ 		auto trajectories = std::vector<Trajectory>(numPlayers, Trajectory{});
++		for (auto& tr : trajectories)
++			tr.Reserve(64, (size_t)obsSize, (size_t)numActions);
++		Trajectory combinedTraj;
++		combinedTraj.Reserve((size_t)config.ppo.tsPerItr + (size_t)numPlayers * 8, (size_t)obsSize, (size_t)numActions);
++
++		// Reusable pinned host buffers for fast DMA H2D inference transfers
++		torch::Tensor tPinnedStates, tPinnedActionMasks;
++		if (ppo->device.is_cuda()) {
++			tPinnedStates = torch::empty({ (int64_t)numPlayers, (int64_t)obsSize }, torch::TensorOptions().dtype(torch::kFloat32).pinned_memory(true));
++			tPinnedActionMasks = torch::empty({ (int64_t)numPlayers, (int64_t)numActions }, torch::TensorOptions().dtype(torch::kUInt8).pinned_memory(true));
++		}
++
+ 		int maxEpisodeLength = (int)(config.ppo.maxEpisodeDuration * (120.f / config.tickSkip));
+ 
+ 		while (true) {
+@@ -521,18 +563,28 @@ void GGL::Learner::Start() {
+ 			for (int i = 0; i < numPlayers; i++)
+ 				newPlayerIndices.push_back(i);
+ 
+-			if (config.trainAgainstOldVersions) {
+-				RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
+-				bool shouldTrainAgainstOld =
+-					(RocketSim::Math::RandFloat() < config.trainAgainstOldChance)
+-					&& !versionMgr->versions.empty()
+-					&& !render;
++			{
++				const float oppRoll = RocketSim::Math::RandFloat();
++				const bool frozenPossible = frozenOpponent != NULL && !render;
++				bool shouldTrainAgainstFrozen = frozenPossible && oppRoll < frozenOpponentChance;
++				bool shouldTrainAgainstOld = false;
++				if (!shouldTrainAgainstFrozen && config.trainAgainstOldVersions) {
++					RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
++					shouldTrainAgainstOld =
++						(oppRoll < (frozenPossible ? frozenOpponentChance : 0.0f) + config.trainAgainstOldChance)
++						&& !versionMgr->versions.empty()
++						&& !render;
++				}
+ 
+-				if (shouldTrainAgainstOld) {
+-					// Set up training against old versions
++				if (shouldTrainAgainstFrozen || shouldTrainAgainstOld) {
++					// Set up training against old versions or the frozen external opponent
+ 
+-					int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
+-					oldVersion = &versionMgr->versions[oldVersionIdx];
++					if (shouldTrainAgainstFrozen) {
++						oldVersion = frozenOpponent;
++					} else {
++						int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
++						oldVersion = &versionMgr->versions[oldVersionIdx];
++					}
+ 
+ 					Team oldVersionTeam = Team(RocketSim::Math::RandInt(0, 2)); 
+ 					
+@@ -552,8 +604,8 @@ void GGL::Learner::Start() {
+ 						}
+ 					}
+ 
+-					tNewPlayerIndices = torch::tensor(newPlayerIndices);
+-					tOldPlayerIndices = torch::tensor(oldPlayerIndices);
++					tNewPlayerIndices = torch::tensor(newPlayerIndices, torch::kInt64).to(ppo->device);
++					tOldPlayerIndices = torch::tensor(oldPlayerIndices, torch::kInt64).to(ppo->device);
+ 				}
+ 			}
+ 
+@@ -562,8 +614,8 @@ void GGL::Learner::Start() {
+ 			int stepsCollected = 0;
+ 			{ // Generate experience
+ 
+-				// Only contains complete episodes
+-				auto combinedTraj = Trajectory();
++				// Only contains complete episodes (reused buffer to avoid 1.5GB reallocs)
++				combinedTraj.Clear();
+ 
+ 				Timer collectionTimer = {};
+ 				{ // Collect timesteps
+@@ -577,9 +629,22 @@ void GGL::Learner::Start() {
+ 						envSet->Reset();
+ 						envStepTime += stepTimer.Elapsed();
+ 
+-						for (float f : envSet->state.obs.data)
+-							if (isnan(f) || isinf(f))
++						{
++							std::atomic<bool> hasBadObs{false};
++							const float* obsPtr = envSet->state.obs.data.data();
++							const size_t obsCols = envSet->state.obs.size[1];
++							RLGC::g_ThreadPool.StartBatchedJobs([&](int pIdx) {
++								const float* row = obsPtr + (size_t)pIdx * obsCols;
++								for (size_t j = 0; j < obsCols; j++) {
++									if (!std::isfinite(row[j])) {
++										hasBadObs.store(true, std::memory_order_relaxed);
++										break;
++									}
++								}
++							}, numPlayers, false);
++							if (hasBadObs.load(std::memory_order_relaxed))
+ 								RG_ERR_CLOSE("Obs builder produced a NaN/inf value");
++						}
+ 
+ 						if (!render && obsStat) {
+ 							// TODO: This samples from old versions too
+@@ -604,13 +669,40 @@ void GGL::Learner::Start() {
+ 						}
+ 
+ 						torch::Tensor tActions, tLogProbs;
+-						torch::Tensor tStates = DIMLIST2_TO_TENSOR<float>(envSet->state.obs);
+-						torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
++						// Parallel copy into pinned host buffers (for DMA H2D) and into per-player trajectories
++						torch::Tensor tStates, tActionMasks;
++						{
++							const auto& obsRows = envSet->state.obs;
++							const auto& maskRows = envSet->state.actionMasks;
++							const size_t obsCols = obsRows.size[1];
++							const size_t maskCols = maskRows.size[1];
++							float* pinnedObsPtr = tPinnedStates.defined() ? tPinnedStates.data_ptr<float>() : nullptr;
++							uint8_t* pinnedMaskPtr = tPinnedActionMasks.defined() ? tPinnedActionMasks.data_ptr<uint8_t>() : nullptr;
++
++							RLGC::g_ThreadPool.StartBatchedJobs([&](int pIdx) {
++								const float* srcObs = obsRows.data.data() + (size_t)pIdx * obsCols;
++								const uint8_t* srcMask = maskRows.data.data() + (size_t)pIdx * maskCols;
++								if (pinnedObsPtr) {
++									std::memcpy(pinnedObsPtr + (size_t)pIdx * obsCols, srcObs, obsCols * sizeof(float));
++									std::memcpy(pinnedMaskPtr + (size_t)pIdx * maskCols, srcMask, maskCols * sizeof(uint8_t));
++								}
++								if (!render && (!oldVersion || !oldVersionPlayerMask[pIdx])) {
++									auto& tr = trajectories[pIdx];
++									size_t oldObsSz = tr.states.size();
++									tr.states.resize(oldObsSz + obsCols);
++									std::memcpy(tr.states.data() + oldObsSz, srcObs, obsCols * sizeof(float));
++									size_t oldMaskSz = tr.actionMasks.size();
++									tr.actionMasks.resize(oldMaskSz + maskCols);
++									std::memcpy(tr.actionMasks.data() + oldMaskSz, srcMask, maskCols * sizeof(uint8_t));
++								}
++							}, numPlayers, false);
+ 
+-						if (!render) {
+-							for (int newPlayerIdx : newPlayerIndices) {
+-								trajectories[newPlayerIdx].states += envSet->state.obs.GetRow(newPlayerIdx);
+-								trajectories[newPlayerIdx].actionMasks += envSet->state.actionMasks.GetRow(newPlayerIdx);
++							if (pinnedObsPtr) {
++								tStates = tPinnedStates;
++								tActionMasks = tPinnedActionMasks;
++							} else {
++								tStates = torch::from_blob(const_cast<float*>(obsRows.data.data()), { (int64_t)numPlayers, (int64_t)obsCols }, torch::kFloat32);
++								tActionMasks = torch::from_blob(const_cast<uint8_t*>(maskRows.data.data()), { (int64_t)numPlayers, (int64_t)maskCols }, torch::kUInt8);
+ 							}
+ 						}
+ 
+@@ -619,10 +711,12 @@ void GGL::Learner::Start() {
+ 						Timer inferTimer = {};
+ 
+ 						if (oldVersion) {
+-							torch::Tensor tdNewStates = tStates.index_select(0, tNewPlayerIndices).to(ppo->device, true);
+-							torch::Tensor tdOldStates = tStates.index_select(0, tOldPlayerIndices).to(ppo->device, true);
+-							torch::Tensor tdNewActionMasks = tActionMasks.index_select(0, tNewPlayerIndices).to(ppo->device, true);
+-							torch::Tensor tdOldActionMasks = tActionMasks.index_select(0, tOldPlayerIndices).to(ppo->device, true);
++							torch::Tensor tdStates = tStates.to(ppo->device, true);
++							torch::Tensor tdActionMasks = tActionMasks.to(ppo->device, true);
++							torch::Tensor tdNewStates = tdStates.index_select(0, tNewPlayerIndices);
++							torch::Tensor tdOldStates = tdStates.index_select(0, tOldPlayerIndices);
++							torch::Tensor tdNewActionMasks = tdActionMasks.index_select(0, tNewPlayerIndices);
++							torch::Tensor tdOldActionMasks = tdActionMasks.index_select(0, tOldPlayerIndices);
+ 
+ 							torch::Tensor tNewActions;
+ 							torch::Tensor tOldActions;
+@@ -630,9 +724,10 @@ void GGL::Learner::Start() {
+ 							ppo->InferActions(tdNewStates, tdNewActionMasks, &tNewActions, &tLogProbs);
+ 							ppo->InferActions(tdOldStates, tdOldActionMasks, &tOldActions, NULL, &oldVersion->models);
+ 
+-							tActions = torch::zeros(numPlayers, tNewActions.dtype());
+-							tActions.index_copy_(0, tNewPlayerIndices, tNewActions.cpu());
+-							tActions.index_copy_(0, tOldPlayerIndices, tOldActions.cpu());
++							torch::Tensor tdActions = torch::empty({ (int64_t)numPlayers }, tNewActions.options());
++							tdActions.index_copy_(0, tNewPlayerIndices, tNewActions);
++							tdActions.index_copy_(0, tOldPlayerIndices, tOldActions);
++							tActions = tdActions.cpu();
+ 						} else {
+ 							torch::Tensor tdStates = tStates.to(ppo->device, true);
+ 							torch::Tensor tdActionMasks = tActionMasks.to(ppo->device, true);
+@@ -713,7 +808,9 @@ void GGL::Learner::Start() {
+ 
+ 								if (terminalType == RLGC::TerminalType::TRUNCATED) {
+ 									// Truncation requires an additional next state for the critic
+-									traj.nextStates += envSet->state.obs.GetRow(newPlayerIdx);
++									const auto& rows = envSet->state.obs;
++									auto begin = rows.data.begin() + (size_t)newPlayerIdx * rows.size[1];
++									traj.nextStates.insert(traj.nextStates.end(), begin, begin + rows.size[1]);
+ 								}
+ 
+ 								combinedTraj.Append(traj);
+@@ -731,18 +828,27 @@ void GGL::Learner::Start() {
+ 				{ // Process timesteps
+ 					RG_NO_GRAD;
+ 
+-					// Make and transpose tensors
+-					torch::Tensor tStates = torch::tensor(combinedTraj.states).reshape({ -1, obsSize });
+-					torch::Tensor tActionMasks = torch::tensor(combinedTraj.actionMasks).reshape({ -1, numActions });
+-					torch::Tensor tActions = torch::tensor(combinedTraj.actions);
+-					torch::Tensor tLogProbs = torch::tensor(combinedTraj.logProbs);
+-					torch::Tensor tRewards = torch::tensor(combinedTraj.rewards);
+-					torch::Tensor tTerminals = torch::tensor(combinedTraj.terminals);
++					// Zero-copy views of collected buffers; transfer once to GPU for critic + PPO
++					const int64_t trajLen = (int64_t)combinedTraj.Length();
++					torch::Tensor tStatesCpu = torch::from_blob(combinedTraj.states.data(), { trajLen, (int64_t)obsSize }, torch::kFloat32);
++					torch::Tensor tActionMasksCpu = torch::from_blob(combinedTraj.actionMasks.data(), { trajLen, (int64_t)numActions }, torch::kUInt8);
++					torch::Tensor tActionsCpu = torch::from_blob(combinedTraj.actions.data(), { trajLen }, torch::kInt32);
++					torch::Tensor tLogProbsCpu = torch::from_blob(combinedTraj.logProbs.data(), { trajLen }, torch::kFloat32);
++					torch::Tensor tRewards = torch::from_blob(combinedTraj.rewards.data(), { trajLen }, torch::kFloat32);
++					torch::Tensor tTerminals = torch::from_blob(combinedTraj.terminals.data(), { trajLen }, torch::kInt8);
++
++					// Transfer states/masks/actions/logProbs once to device (L40S has 46GB VRAM; 400k*957*4B = 1.5GB)
++					torch::Tensor tStates = ppo->device.is_cuda() ? tStatesCpu.to(ppo->device) : tStatesCpu.clone();
++					torch::Tensor tActionMasks = ppo->device.is_cuda() ? tActionMasksCpu.to(ppo->device) : tActionMasksCpu.clone();
++					torch::Tensor tActions = tActionsCpu.to(ppo->device, torch::kInt64);
++					torch::Tensor tLogProbs = ppo->device.is_cuda() ? tLogProbsCpu.to(ppo->device) : tLogProbsCpu.clone();
+ 
+ 					// States we truncated at (there could be none)
+ 					torch::Tensor tNextTruncStates;
+-					if (!combinedTraj.nextStates.empty())
+-						tNextTruncStates = torch::tensor(combinedTraj.nextStates).reshape({ -1, obsSize });
++					if (!combinedTraj.nextStates.empty()) {
++						int64_t nTrunc = (int64_t)(combinedTraj.nextStates.size() / (size_t)obsSize);
++						tNextTruncStates = torch::from_blob(combinedTraj.nextStates.data(), { nTrunc, (int64_t)obsSize }, torch::kFloat32).to(ppo->device);
++					}
+ 
+ 					report["Average Step Reward"] = tRewards.mean().item<float>();
+ 					report["Collected Timesteps"] = stepsCollected;
+@@ -751,29 +857,24 @@ void GGL::Learner::Start() {
+ 					torch::Tensor tTruncValPreds;
+ 
+ 					if (ppo->device.is_cpu()) {
+-						// Predict values all at once
+-						tValPreds = ppo->InferCritic(tStates.to(ppo->device, true, true)).cpu();
++						tValPreds = ppo->InferCritic(tStates).cpu();
+ 						if (tNextTruncStates.defined())
+-							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
++							tTruncValPreds = ppo->InferCritic(tNextTruncStates).cpu();
+ 					} else {
+-						// Predict values using minibatching
+-						tValPreds = torch::zeros({ (int64_t)combinedTraj.Length() });
+-						for (int i = 0; i < combinedTraj.Length(); i += ppo->config.miniBatchSize) {
+-							int start = i;
+-							int end = RS_MIN(i + ppo->config.miniBatchSize, combinedTraj.Length());
+-							torch::Tensor tStatesPart = tStates.slice(0, start, end);
+-
+-							auto valPredsPart = ppo->InferCritic(tStatesPart.to(ppo->device, true, true)).cpu();
++						// tStates is already resident on GPU — zero H2D copies!
++						torch::Tensor tdValPreds = torch::empty({ trajLen }, torch::TensorOptions().dtype(torch::kFloat32).device(ppo->device));
++						for (int64_t i = 0; i < trajLen; i += ppo->config.miniBatchSize) {
++							int64_t start = i;
++							int64_t end = RS_MIN(i + (int64_t)ppo->config.miniBatchSize, trajLen);
++							auto valPredsPart = ppo->InferCritic(tStates.slice(0, start, end));
+ 							RG_ASSERT(valPredsPart.size(0) == (end - start));
+-							tValPreds.slice(0, start, end).copy_(valPredsPart, true);
++							tdValPreds.slice(0, start, end).copy_(valPredsPart);
+ 						}
++						tValPreds = tdValPreds.cpu();
+ 
+ 						if (tNextTruncStates.defined()) {
+-							// This really just should never happen
+-							// If this is ever actually a real problem in a legitimate use case, ping Zealan in the dead of night
+ 							RG_ASSERT(tNextTruncStates.size(0) <= ppo->config.miniBatchSize);
+-
+-							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
++							tTruncValPreds = ppo->InferCritic(tNextTruncStates).cpu();
+ 						}
+ 					}
+ 
+@@ -804,18 +905,22 @@ void GGL::Learner::Start() {
+ 					report["GAE/Avg Advantage"] = tAdvantages.abs().mean().item<float>();
+ 					report["GAE/Avg Val Target"] = tTargetVals.abs().mean().item<float>();
+ 
+-					// Set experience buffer
++					// Set experience buffer (all tensors on ppo->device)
+ 					experience.data.actions = tActions;
+ 					experience.data.logProbs = tLogProbs;
+ 					experience.data.actionMasks = tActionMasks;
+ 					experience.data.states = tStates;
+-					experience.data.advantages = tAdvantages;
+-					experience.data.targetValues = tTargetVals;
++					experience.data.advantages = tAdvantages.to(ppo->device);
++					experience.data.targetValues = tTargetVals.to(ppo->device);
+ 				}
+ 
+-				// Free CUDA cache
++				// Free CUDA cache (skip when GGL_KEEP_CUDA_CACHE=1)
+ #ifdef RG_CUDA_SUPPORT
+-				if (ppo->device.is_cuda())
++				static const bool keepCudaCache = []() {
++					const char* v = std::getenv("GGL_KEEP_CUDA_CACHE");
++					return v && std::string(v) == "1";
++				}();
++				if (ppo->device.is_cuda() && !keepCudaCache)
+ 					c10::cuda::CUDACachingAllocator::emptyCache();
+ #endif
+ 
+@@ -823,6 +928,8 @@ void GGL::Learner::Start() {
+ 				Timer learnTimer = {};
+ 				ppo->Learn(experience, report, isFirstIteration);
+ 				report["PPO Learn Time"] = learnTimer.Elapsed();
++				// Release GPU experience tensors before next collection
++				experience.data = ExperienceTensors{};
+ 
+ 				// Set metrics
+ 				float consumptionTime = consumptionTimer.Elapsed();

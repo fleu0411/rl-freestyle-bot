@@ -2,6 +2,9 @@
 
 #include <private/GigaLearnCPP/Util/Models.h>
 #include <torch/torch.h>
+#include <ATen/autocast_mode.h>
+#include <ATen/Context.h>
+#include <cstdlib>
 #include <torch/script.h>
 #include <cmath>
 #include <filesystem>
@@ -52,30 +55,43 @@ struct NextoEARLBlockImpl : torch::nn::Module {
         const int64_t T = qn.size(1); // 1
         const int64_t S = kvn.size(1);
 
-        auto w_chunks = in_proj_weight.chunk(3, 0);
-        auto b_chunks = in_proj_bias.chunk(3, 0);
+        // Fused KV projection + zero-copy [B, H, L, D] layout + fused SDPA
+        auto q = torch::nn::functional::linear(qn, in_proj_weight.narrow(0, 0, EMBED_DIM), in_proj_bias.narrow(0, 0, EMBED_DIM));
+        auto kv = torch::nn::functional::linear(kvn, in_proj_weight.narrow(0, EMBED_DIM, 2 * EMBED_DIM), in_proj_bias.narrow(0, EMBED_DIM, 2 * EMBED_DIM));
+        auto kv_chunks = kv.chunk(2, -1);
 
-        // Linear projections: [B, T, E] and [B, S, E]
-        auto q = torch::nn::functional::linear(qn, w_chunks[0], b_chunks[0]);
-        auto k = torch::nn::functional::linear(kvn, w_chunks[1], b_chunks[1]);
-        auto v = torch::nn::functional::linear(kvn, w_chunks[2], b_chunks[2]);
+        q = q.view({B, T, NUM_HEADS, HEAD_DIM}).transpose(1, 2);
+        auto k = kv_chunks[0].view({B, S, NUM_HEADS, HEAD_DIM}).transpose(1, 2);
+        auto v = kv_chunks[1].view({B, S, NUM_HEADS, HEAD_DIM}).transpose(1, 2);
 
-        // Reshape to [B * H, L, D] matching PyTorch MultiheadAttention exactly
-        q = q.transpose(0, 1).contiguous().view({T, B * NUM_HEADS, HEAD_DIM}).transpose(0, 1);
-        k = k.transpose(0, 1).contiguous().view({S, B * NUM_HEADS, HEAD_DIM}).transpose(0, 1);
-        v = v.transpose(0, 1).contiguous().view({S, B * NUM_HEADS, HEAD_DIM}).transpose(0, 1);
-
-        constexpr float INV_SQRT_D = 1.0f / 5.656854249492381f; // 1 / sqrt(32)
-        auto attn = torch::bmm(q * INV_SQRT_D, k.transpose(-2, -1)); // [B*H, T, S]
-
-        if (key_padding_mask.defined()) {
-            auto mask4d = key_padding_mask.view({B, 1, 1, S}).expand({B, NUM_HEADS, T, S}).reshape({B * NUM_HEADS, T, S});
-            attn = attn + mask4d;
+        // Chunk along batch dim at 32768 to stay safely below CUDA gridDim.y/z max (65535)
+        constexpr int64_t SDPA_MAX_B = 32768;
+        torch::Tensor attn_out;
+        if (B <= SDPA_MAX_B) {
+            if (key_padding_mask.defined()) {
+                auto mask4d = key_padding_mask.view({B, 1, 1, S}).to(q.scalar_type());
+                attn_out = at::scaled_dot_product_attention(q, k, v, mask4d);
+            } else {
+                attn_out = at::scaled_dot_product_attention(q, k, v);
+            }
+        } else {
+            std::vector<torch::Tensor> parts;
+            parts.reserve((B + SDPA_MAX_B - 1) / SDPA_MAX_B);
+            for (int64_t off = 0; off < B; off += SDPA_MAX_B) {
+                int64_t len = std::min(SDPA_MAX_B, B - off);
+                auto qc = q.narrow(0, off, len);
+                auto kc = k.narrow(0, off, len);
+                auto vc = v.narrow(0, off, len);
+                if (key_padding_mask.defined()) {
+                    auto mc = key_padding_mask.narrow(0, off, len).view({len, 1, 1, S}).to(q.scalar_type());
+                    parts.push_back(at::scaled_dot_product_attention(qc, kc, vc, mc));
+                } else {
+                    parts.push_back(at::scaled_dot_product_attention(qc, kc, vc));
+                }
+            }
+            attn_out = torch::cat(parts, 0);
         }
-
-        auto attn_probs = torch::softmax(attn, -1);
-        auto attn_out = torch::bmm(attn_probs, v); // [B*H, T, D]
-        attn_out = attn_out.transpose(0, 1).contiguous().view({T, B, EMBED_DIM}).transpose(0, 1); // [B, T, E]
+        attn_out = attn_out.transpose(1, 2).reshape({B, T, EMBED_DIM}); // [B, T, E]
         attn_out = out_proj->forward(attn_out);
 
         auto x = q_in + attn_out;
@@ -243,7 +259,37 @@ public:
         this->optim = GGL::MakeOptimizer(config.optimType, this->parameters(), 0.0f);
     }
 
-    torch::Tensor Forward(torch::Tensor input, bool /*halfPrec*/) override {
+    torch::Tensor Forward(torch::Tensor input, bool halfPrec) override {
+        static const bool envInferBf16 = []() {
+            const char* v = std::getenv("GGL_NEXTO_INFER_BF16");
+            return v && std::string(v) == "1";
+        }();
+        static const bool envTrainBf16 = []() {
+            const char* v = std::getenv("GGL_NEXTO_TRAIN_BF16");
+            return v && std::string(v) == "1";
+        }();
+        static const bool initTf32 = []() {
+            const char* v = std::getenv("GGL_ALLOW_TF32");
+            if (v && std::string(v) == "1") {
+                at::globalContext().setAllowTF32CuBLAS(true);
+                at::globalContext().setAllowTF32CuDNN(true);
+            }
+            return true;
+        }();
+        (void)initTf32;
+
+        const bool isInfer = !torch::GradMode::is_enabled();
+        const bool useBf16 = device.is_cuda() && (isInfer ? (halfPrec || envInferBf16 || envTrainBf16) : envTrainBf16);
+        if (useBf16) {
+            bool prevEn = at::autocast::is_autocast_enabled(at::kCUDA);
+            auto prevDt = at::autocast::get_autocast_dtype(at::kCUDA);
+            at::autocast::set_autocast_dtype(at::kCUDA, at::kBFloat16);
+            at::autocast::set_autocast_enabled(at::kCUDA, true);
+            auto out = net->forward(input);
+            at::autocast::set_autocast_enabled(at::kCUDA, prevEn);
+            at::autocast::set_autocast_dtype(at::kCUDA, prevDt);
+            return out.to(torch::kFloat32);
+        }
         return net->forward(input);
     }
 
