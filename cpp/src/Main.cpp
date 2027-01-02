@@ -349,6 +349,13 @@ int main(int argc, char* argv[]) {
     lcfg.ppo.gaeLambda = g_cfg.gae_lambda;
     lcfg.ppo.policyLR = g_cfg.policy_lr;
     lcfg.ppo.criticLR = g_cfg.critic_lr;
+    if (g_cfg.nexto_mode && g_cfg.nexto_kl_anchor && g_cfg.nexto_kl_coef > 0.0f) {
+        lcfg.ppo.useGuidingPolicy = true;
+        lcfg.ppo.guidingPolicyPath = g_cfg.nexto_kl_anchor_path;
+        lcfg.ppo.guidingStrength = g_cfg.nexto_kl_coef;
+        std::cout << "[NextoKL] Anchor KL penalty enabled: coef=" << g_cfg.nexto_kl_coef
+                  << " anchor=" << g_cfg.nexto_kl_anchor_path << std::endl;
+    }
     lcfg.ppo.maxEpisodeDuration = (double)g_cfg.game_timeout_seconds;
 
     lcfg.ppo.sharedHead.layerSizes = g_cfg.shared_head_layer_sizes;

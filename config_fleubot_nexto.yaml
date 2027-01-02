@@ -20,8 +20,30 @@ nexto:
   enabled: true
   reward_mode: "nexto"
   weights_path: "models/nexto/nexto-model.pt"
-  critic_warmup_steps: 100000000
+  critic_warmup_steps: 600356096
   critic_warmup_lr: 0.0003
+  extra_blocks: 2
+  extra_mlp_width: 512
+  # KL penalty toward frozen original Nexto (KL(current || original)).
+  kl_anchor: true
+  kl_coef: 0.05
+  kl_anchor_path: "/root/rl-freestyle-bot-nexto/frozen_nexto_original"
+  # Nexto fine-tune reward rebalance (Jan 1 2027): winning matters much more, farmable shaping cut.
+  goal_w: 30.0
+  concede_w: 15.0
+  goal_speed_bonus_w: 0.0
+  goal_dist_bonus_w: 5.0
+  touch_height_w: 0.0
+  touch_accel_w: 0.0
+  flip_reset_w: 2.0
+  dist_w: 0.10
+  align_w: 0.10
+  boost_gain_w: 0.75
+  boost_lose_w: 0.4
+  fs_air_dribble_touch_w: 0.0
+  fs_reset_followup_touch_w: 0.0
+  fs_flick_or_musty_touch_w: 0.0
+  fs_wall_takeoff_touch_w: 0.0
 
 ppo:
   num_games: 2048

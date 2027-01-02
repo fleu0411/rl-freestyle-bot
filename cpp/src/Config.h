@@ -141,6 +141,10 @@ struct KitConfig {
     float critic_warmup_lr = 3e-4f;
     int nexto_extra_blocks = 0;
     int nexto_extra_mlp_width = 0;
+    // KL penalty toward frozen original Nexto, so fine-tuning cannot drift away from good play.
+    bool nexto_kl_anchor = false;
+    float nexto_kl_coef = 0.0f;
+    std::string nexto_kl_anchor_path = "frozen_nexto_original";
 
     // Nexto fine-tune reward weights (defaults = original Necto port values).
     std::unordered_map<std::string, float> nexto_reward = {
@@ -337,6 +341,9 @@ struct KitConfig {
                     else if (key == "freestyle_start_scale") freestyle_start_scale = std::stof(val);
                     else if (key == "extra_blocks") nexto_extra_blocks = std::stoi(val);
                     else if (key == "extra_mlp_width") nexto_extra_mlp_width = std::stoi(val);
+                    else if (key == "kl_anchor") nexto_kl_anchor = ParseBool(val);
+                    else if (key == "kl_coef") nexto_kl_coef = std::stof(val);
+                    else if (key == "kl_anchor_path") nexto_kl_anchor_path = val;
                     else if (nexto_reward.count(key)) nexto_reward[key] = std::stof(val);
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {

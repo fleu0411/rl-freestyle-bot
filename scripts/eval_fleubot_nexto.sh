@@ -257,6 +257,8 @@ GUARD_LOG = DATA / "nexto_rollbacks.jsonl"
 GUARD_BEST = ROOT / "checkpoints_fleubot_nexto_guard_best"
 GUARD_PENDING = DATA / "nexto_guard_pending_rollback.json"
 GUARD_MARGIN = 0.075
+# Sustained decline: two evals in a row each at least this far below the reference.
+GUARD_SUSTAINED_MARGIN = 0.035
 GUARD_PENDING_DIR = ROOT / "checkpoints_fleubot_nexto_guard_candidate"
 FORCE_EVAL = DATA / "nexto_eval_force.json"
 CONFIG = CODE / "config_fleubot_nexto.yaml"
@@ -373,6 +375,7 @@ def do_rollback(g, trigger_steps, reason):
     set_policy_lr(new_lr)
     subprocess.run(["tmux", "new-session", "-d", "-s", "rltrain", f"bash {RUN_SCRIPT}"], check=True)
     g["bad_streak"] = 0
+    g["recent_win_rates"] = []
     g["rollbacks"] = int(g.get("rollbacks", 0)) + 1
     g["last_rollback_steps"] = live
     g["policy_lr"] = new_lr
@@ -443,11 +446,24 @@ def guard_after_eval(ckpt, rec):
         g["bad_streak"] = int(g.get("bad_streak", 0)) + 1
     else:
         g["bad_streak"] = 0
+    recent = list(g.get("recent_win_rates", []))
+    recent.append({"steps": ckpt, "win_rate": wr})
+    recent = recent[-4:]
+    g["recent_win_rates"] = recent
+    sustained_threshold = ref - GUARD_SUSTAINED_MARGIN
+    sustained = (
+        len(recent) >= 2
+        and float(recent[-1]["win_rate"]) < sustained_threshold
+        and float(recent[-2]["win_rate"]) < sustained_threshold
+    )
     save_guard(g)
     log_guard_event({"event": "check", "steps": ckpt, "win_rate": wr, "reference": ref,
-                     "threshold": round(threshold, 4), "bad_streak": g["bad_streak"]})
+                     "threshold": round(threshold, 4), "bad_streak": g["bad_streak"],
+                     "sustained_threshold": round(sustained_threshold, 4), "sustained": sustained})
     if g["bad_streak"] >= 2:
         do_rollback(g, ckpt, f"2 evals in a row below {threshold:.3f} (eval {wr:.3f})")
+    elif sustained:
+        do_rollback(g, ckpt, f"sustained decline: 2 evals in a row below {sustained_threshold:.3f} (last {float(recent[-2]['win_rate']):.3f}, {wr:.3f})")
 
 def main():
     DATA.mkdir(parents=True, exist_ok=True)

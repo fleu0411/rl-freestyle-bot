@@ -1,0 +1,25 @@
+--- /workspace/fleubot-audit/ggl/private/GigaLearnCPP/PPO/PPOLearner.cpp	2027-01-01 23:02:20.044591001 -0500
++++ /workspace/fleubot-audit/fix/PPOLearner.cpp	2027-01-01 23:10:31.901121634 -0500
+@@ -268,7 +268,8 @@
+ 							guidingProbs = InferPolicyProbsFromModels(guidingPolicyModels, obs, actionMasks, config.policyTemperature, config.useHalfPrecision);
+ 						}
+ 
+-						auto guidingLoss = (guidingProbs - probs).abs().mean();
++						// KL(current || anchor): keeps the fine-tuned policy close to frozen original Nexto.
++						auto guidingLoss = (probs * (probs.clamp_min(1e-11f).log() - guidingProbs.clamp_min(1e-11f).log())).sum(-1).mean();
+ 						avgGuidingLoss.Add(guidingLoss.detach().cpu().item<float>());
+ 						guidingLoss = guidingLoss * config.guidingStrength;
+ 						ppoLoss = ppoLoss + guidingLoss;
+--- /workspace/fleubot-audit/ggl/private/GigaLearnCPP/PPO/GAE.cpp	2027-01-01 23:02:19.828590583 -0500
++++ /workspace/fleubot-audit/fix/GAE.cpp	2027-01-01 23:10:31.901121634 -0500
+@@ -74,7 +74,9 @@
+ 			if (truncCount >= numTruncs)
+ 				RG_ERR_CLOSE("GAE encountered too many truncated terminals, not enough val preds (max: " << numTruncs << ")")
+ 
+-			nextValPred = _truncValPreds[truncCount];
++			// Truncation next-states are stored in forward order, but this scan runs backward,
++			// so index the stored predictions from the end.
++			nextValPred = _truncValPreds[numTruncs - 1 - truncCount];
+ 			truncCount++;
+ 		} else {
+ 			nextValPred = _valPreds[step + 1];
