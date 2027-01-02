@@ -68,6 +68,7 @@ class WallFreestyleRLBot(FreestyleRLBot):
                     car_right=tuple(float(x) for x in car.physics.right),
                     on_ground=bool(car.on_ground),
                     team=int(car.team_num),
+                    boost=float(car.boost_amount),
                 )
                 if c_out is not None:
                     return ControllerState(

@@ -16,6 +16,18 @@ enum class WallDrillVariant : int {
 constexpr int START_VARIANT_COUNT = 7;
 constexpr int START_VARIANT_BUCKETS = START_VARIANT_COUNT + 1; // Last bucket: unknown starts
 
+// Per-wall statistics include only the four original start types, which count toward gates.
+constexpr int WALL_START_COUNT = 6;
+constexpr int ALL_GATE_BUCKETS = START_VARIANT_BUCKETS + WALL_START_COUNT;
+
+inline const char* WallStartName(int w) {
+    static const char* names[WALL_START_COUNT] = {
+        "SideOwnHalf", "SideOpponentHalf", "BackOwnHalf",
+        "BackOpponentHalf", "CornerOwnHalf", "CornerOpponentHalf"
+    };
+    return w >= 0 && w < WALL_START_COUNT ? names[w] : "Unknown";
+}
+
 inline const char* StartVariantName(int v) {
     static const char* names[START_VARIANT_COUNT] = {
         "PoppedOffWall", "RollingUpWall", "UnderBallAir", "NearWallMidAir",

@@ -48,7 +48,10 @@ inline bool IsOnWall(const RLGC::Player& car) {
     const Vec& up = car.rotMat.up;
     bool nearSide = std::fabs(pos.x) > (RLGC::CommonValues::SIDE_WALL_X - 220.0f);
     bool nearBack = std::fabs(pos.y) > (RLGC::CommonValues::BACK_WALL_Y - 220.0f);
-    return (nearSide || nearBack) && pos.z > 120.0f && std::fabs(up.z) < 0.65f;
+    // The diagonal corner walls lie on |x| + |y| = 8064.
+    bool nearCorner = (std::fabs(pos.x) + std::fabs(pos.y)) > 8064.0f - 310.0f &&
+                      std::fabs(pos.x) > 2750.0f && std::fabs(pos.y) > 3750.0f;
+    return (nearSide || nearBack || nearCorner) && pos.z > 120.0f && std::fabs(up.z) < 0.65f;
 }
 
 inline bool IsOnArenaSurface(const RLGC::Player& car) {

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Low-priority, read-only status server for wall freestyle training."""
+"""Live status server for wall freestyle training."""
 import os, sys, json, time, re, gzip, math, threading, subprocess, traceback
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from cumulative import CumulativeEpisodes
 
 ROOT = Path(os.environ.get("STATUS_ROOT", Path(__file__).resolve().parent.parent))
 DATA = ROOT / "data_freestyle"
@@ -28,6 +29,14 @@ VARIANT_NAMES = {
     "BallOnCarWall":"Ball on car up the wall",
     "AirDribbleMid":"Air dribble in progress",
     "ResetReady":"Ready for a flip reset",
+}
+WALL_NAMES = {
+    "SideOwnHalf":"Side wall · own half",
+    "SideOpponentHalf":"Side wall · opponent half",
+    "BackOwnHalf":"Back wall · own half",
+    "BackOpponentHalf":"Back wall · opponent half",
+    "CornerOwnHalf":"Corner · own half",
+    "CornerOpponentHalf":"Corner · opponent half",
 }
 HISTORY_KEYS = ["timesteps", "steps_per_sec", "air_touches_per_ep", "avg_air_dribble_chain",
                 "rolling_air_touches_per_ep", "rolling_avg_air_dribble_chain"]
@@ -226,7 +235,7 @@ def find_gates(stats):
     def walk(d, path=()):
         if not isinstance(d, dict): return
         for k, v in d.items():
-            if "threshold" in str(k).lower() or k in ("reward_terms",):
+            if "threshold" in str(k).lower() or k in ("reward_terms", "wall_starts"):
                 continue
             if k in GATES:
                 val = rate_value(v)
@@ -572,9 +581,39 @@ class Collector:
                           "nobounce_goal_given_control_rate","placed_goal_given_control_rate",
                           "reset_attempts","reset_touch_rate","reset_touch_given_reset_rate"]
                 row = {k:vd.get(k) if num(vd.get(k)) else None for k in fields}
-                row.update({"key":str(vn),"name":VARIANT_NAMES.get(vn,str(vn)),
+                excluded = vd.get("counted_for_gates") is False
+                row.update({"key":str(vn),"name":VARIANT_NAMES.get(vn,str(vn))+(" — practice starts (not counted)" if excluded else ""),
+                            "counted_for_gates":not excluded,
                             "share":vd["episodes"]/total_starts if total_starts and num(vd.get("episodes")) else 0})
                 starts.append(row)
+
+        walls = []
+        raw_walls = s.get("wall_starts")
+        if isinstance(raw_walls,dict):
+            total_walls = sum(v["episodes"] for v in raw_walls.values()
+                              if isinstance(v,dict) and num(v.get("episodes")))
+            for wn,wd in raw_walls.items():
+                if not isinstance(wd,dict): continue
+                fields = ["episodes","controlled_attempts","gate_a1_rate","gate_a2_rate","controlled_attempt_rate",
+                          "chain5_rate","nobounce_goal_rate","chain5_given_control_rate",
+                          "nobounce_goal_given_control_rate","placed_goal_given_control_rate",
+                          "reset_attempts","reset_touch_rate","reset_touch_given_reset_rate"]
+                row = {k:wd.get(k) if num(wd.get(k)) else None for k in fields}
+                row.update({"key":str(wn),"name":WALL_NAMES.get(wn,str(wn)),"counted_for_gates":True,
+                            "share":wd["episodes"]/total_walls if total_walls and num(wd.get("episodes")) else 0})
+                walls.append(row)
+
+        all_start_comparisons = []
+        if isinstance(s.get("gate_excluded_starts"),list):
+            for key,label in [
+                ("gate_a1_rate","At least 1 controlled air touch"),
+                ("gate_a2_rate","2+ close air touches"),
+                ("chain5_given_control_rate","5+ touch air dribble once it has control"),
+                ("nobounce_goal_given_control_rate","No-bounce goal once it has control"),
+                ("reset_touch_rate","Flip reset followed by a touch"),
+            ]:
+                if num(s.get(key)) and num(s.get(key+"_all_starts")):
+                    all_start_comparisons.append({"label":label,"counted":s[key],"all":s[key+"_all_starts"]})
 
         legacy = []
         if not gates and idx < 3:
@@ -623,6 +662,21 @@ class Collector:
             if num(s.get("stage_steps")) and minimum > 0:
                 extra.append({"label":"Minimum steps in this stage","value":s["stage_steps"],"target":minimum,"unit":"steps","variants":{}})
 
+        cumulative = None
+        try:
+            if getattr(self, "cumulative", None) is None:
+                self.cumulative = CumulativeEpisodes(DATA, ROOT/"train_freestyle.log")
+            cumulative = self.cumulative.refresh()
+        except Exception:
+            traceback.print_exc()
+            errors.append("Could not update the total number of attempts.")
+        tick_skip = 8
+        for path, v in flatten(cfg):
+            if path[-1] == "tick_skip" and num(v) and v > 0:
+                tick_skip = v
+                break
+        simulated_hours = max(0, steps) * tick_skip / 120.0 / 3600.0
+
         chart = self.history
         if len(chart) > 300:
             last = len(chart)-1
@@ -646,13 +700,18 @@ class Collector:
             "stale": bool(running and last_data and now-last_data > 120),
             "data_time":last_data, "steps":steps, "steps_per_sec":speed if running else 0,
             "stage":stage, "stage_idx":idx, "stages":[{"id":"ABCD"[i],"name":n} for i,n in enumerate(STAGES)],
-            "starts":starts,
+            "starts":starts, "walls":walls, "all_start_comparisons":all_start_comparisons,
+            "dodge_air_touch_share":s.get("dodge_air_touch_share") if num(s.get("dodge_air_touch_share")) else None,
+            "first_air_dodge_share":s.get("first_air_dodge_share") if num(s.get("first_air_dodge_share")) else None,
             "gates":current, "all_gates":gates, "legacy_gates":legacy, "extra_gates":extra,
             "stats":public, "best_air_dribble":best,
             "goal_speed_kmh":s.get("avg_goal_speed_uu")*.036 if num(s.get("avg_goal_speed_uu")) else None,
             "history":[[p.get(k) for k in HISTORY_KEYS] for p in chart],
             "milestones":[milestone_view(m) for m in miles],
             "reward_terms":{str(k):v for k,v in (s.get("reward_terms") or {}).items() if num(v)} if isinstance(s.get("reward_terms"),dict) else {},
+            "totals":{"simulated_hours":simulated_hours, "simulated_days":simulated_hours/24.0,
+                      "attempts":cumulative["episodes"] if cumulative else None,
+                      "attempts_estimated":cumulative["estimated"] if cumulative else False},
             "spend":{"start":START,"hourly":RATE,"hours":hours,"estimated":hours*RATE},
             "checks": {"passed": s.get("gate_consecutive_checks"), "required": s.get("gate_required_checks")}
                       if num(s.get("gate_consecutive_checks")) and num(s.get("gate_required_checks")) else None,

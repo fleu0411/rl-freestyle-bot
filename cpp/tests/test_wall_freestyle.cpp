@@ -768,7 +768,7 @@ return total;
             auto conf = (dir / "config.yaml").string();
             {
                 std::ofstream f(conf);
-                f << "curriculum_gates:\n  b_chain5_given_control: 0.8\n  b_chain5: 0.3\n"
+                f << "curriculum_gates:\n  gate_excluded_starts: []\n  b_chain5_given_control: 0.8\n  b_chain5: 0.3\n"
                   << "  b_nobounce_goal: 0.2\n  b_nobounce_goal_given_control: 0.75\n"
                   << "  b_controlled_attempt: 0.72\n  b_min_controlled_attempts: 30000\n"
                   << "start_weights:\n";

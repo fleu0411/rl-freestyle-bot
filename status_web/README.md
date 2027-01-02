@@ -1,6 +1,6 @@
 # Wall Freestyle Bot status website
 
-Read-only dashboard. Uses only the Python standard library.
+Status dashboard using only the Python standard library. It persists cumulative attempts in data_freestyle/cumulative_episodes.json.
 Start on the training rental with:
 
     python3 /root/rl-freestyle-bot/status_web/watchdog.py --start

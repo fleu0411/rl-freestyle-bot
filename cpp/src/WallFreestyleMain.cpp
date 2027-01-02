@@ -82,6 +82,7 @@ EnvCreateResult EnvCreateFunc(int index) {
     };
     auto* reward = new WallFreestyleRewardSystem(g_wfCfg, &g_stats);
     reward->startVariantPtr = &setter->current_variant;
+    reward->startWallPtr = &setter->current_wall;
     result.rewards = {
         { reward, 1.0f }
     };
@@ -189,6 +190,10 @@ int main(int argc, char* argv[]) {
               << ", C reset " << g_wfCfg.gate_c_reset_touch_rate << " goal " << g_wfCfg.gate_c_nobounce_goal_rate
               << "; " << g_wfCfg.gate_required_checks << " checks spanning " << g_wfCfg.gate_required_span
               << " steps; window " << g_wfCfg.rolling_window_steps << std::endl;
+    std::cout << "[Curriculum] Starts excluded from gates:";
+    for (int v = 0; v < START_VARIANT_COUNT; ++v)
+        if (g_wfCfg.gate_excluded_starts[v]) std::cout << " " << StartVariantName(v);
+    std::cout << std::endl;
     if (!meshesOverride.empty()) g_cfg.collision_meshes = meshesOverride;
     g_cfg.checkpoints_dir = ckptOverride;
     g_cfg.data_dir = dataOverride;

@@ -21,6 +21,7 @@ public:
     std::mt19937 rng;
     std::atomic<int>* stagePtr; // 0=A, 1=B, 2=C, 3=D
     int current_variant = START_VARIANT_COUNT;
+    int current_wall = -1; // Wall category of the original start types; -1 for practice starts
     StartWeights startWeights = DefaultStartWeights();
 
     explicit WallFreestyleStateSetter(uint32_t seed = 42, std::atomic<int>* curriculumStage = nullptr)
@@ -157,144 +158,147 @@ public:
         }
     }
 
+    // Equal probability for side walls, back walls and corners, and for both halves.
+    void SetWallStart(Arena* arena, Car* car, WallDrillVariant variant, int stage, float sx) {
+        const int type = std::min(2, (int)(Rand01() * 3.0f));
+        const float sy = Rand01() < 0.5f ? -1.0f : 1.0f;
+        Vec wall, inward;
+        if (type == 0) {
+            wall = Vec(sx * 4096.0f, sy * RandUniform(250.0f, 3400.0f), 0.0f);
+            inward = Vec(-sx, 0.0f, 0.0f);
+        } else if (type == 1) {
+            // Outside the goal mouth, on either side of the net.
+            wall = Vec(sx * RandUniform(1450.0f, 2700.0f), sy * 5120.0f, 0.0f);
+            inward = Vec(0.0f, -sy, 0.0f);
+        } else {
+            float x = RandUniform(3300.0f, 3750.0f);
+            wall = Vec(sx * x, sy * (8064.0f - x), 0.0f);
+            inward = Vec(-sx * 0.70710678f, -sy * 0.70710678f, 0.0f);
+        }
+        const Vec Z(0, 0, 1);
+        Vec toNet = SafeUnit(Vec(-wall.x, 5120.0f - wall.y, 0.0f));
+        Vec tangent(-inward.y, inward.x, 0.0f);
+        float alongNet = tangent.Dot(toNet);
+        if (std::fabs(alongNet) > 0.05f) {
+            if (alongNet < 0.0f) tangent = -tangent;
+        } else {
+            // Own back wall: move outward toward the corner, leaving room behind the ball.
+            tangent = Vec(sx, 0.0f, 0.0f);
+        }
+        // Avoid small numerical differences between mirrored side walls.
+        if (type == 0) tangent = Vec(0, 1, 0);
+
+        auto at = [&](float distance, float along, float z) {
+            return wall + inward * distance + tangent * along + Z * z;
+        };
+        Vec bpos, bvel, cpos, cvel, fwd, up = Z;
+        bool carOnWall = false;
+
+        if (variant == WallDrillVariant::PoppedOffWall) {
+            float bd = RandUniform(170.0f, 440.0f);
+            float bz = RandUniform(620.0f, 1180.0f);
+            bpos = at(bd, 0.0f, bz);
+            float inSpeed = RandUniform(350.0f, 650.0f);
+            float tanSpeed = RandUniform(250.0f, 550.0f);
+            float upSpeed = RandUniform(950.0f, 1350.0f);
+            bvel = inward * inSpeed + tangent * tanSpeed + Z * upSpeed;
+            bool alreadyJumped = Rand01() < 0.70f;
+            if (alreadyJumped) {
+                float cd = std::max(90.0f, bd - RandUniform(0.0f, 100.0f));
+                cpos = at(cd, -RandUniform(130.0f, 260.0f), bz - RandUniform(170.0f, 240.0f));
+                fwd = SafeUnit(bpos - cpos);
+                cvel = bvel + inward * RandUniform(-60.0f, 60.0f)
+                            + tangent * RandUniform(-50.0f, 80.0f)
+                            + Z * RandUniform(-60.0f, 100.0f);
+            } else {
+                cpos = at(18.0f, -RandUniform(120.0f, 280.0f), bz - RandUniform(150.0f, 240.0f));
+                fwd = SafeUnit(tangent * 0.35f + Z);
+                up = inward;
+                carOnWall = true;
+                cvel = tangent * std::max(0.0f, bvel.Dot(tangent)) + Z * RandUniform(1100.0f, 1500.0f);
+            }
+        } else if (variant == WallDrillVariant::RollingUpWall) {
+            float bz = RandUniform(320.0f, 760.0f);
+            bpos = at(94.0f, 0.0f, bz);
+            float upSpeed = RandUniform(1200.0f, 1800.0f);
+            float tanSpeed = RandUniform(200.0f, 450.0f);
+            bvel = inward * RandUniform(20.0f, 140.0f) + tangent * tanSpeed + Z * upSpeed;
+            cpos = at(18.0f, -RandUniform(80.0f, 200.0f), bz - RandUniform(190.0f, 280.0f));
+            fwd = SafeUnit(tangent * (tanSpeed / upSpeed) + Z);
+            up = inward;
+            carOnWall = true;
+            cvel = tangent * (tanSpeed + RandUniform(-60.0f, 100.0f))
+                 + Z * std::min(2100.0f, upSpeed + RandUniform(-40.0f, 150.0f));
+        } else if (variant == WallDrillVariant::UnderBallAir) {
+            // Still an airborne start, but associated with a wall on either half.
+            float bd = RandUniform(650.0f, 1500.0f);
+            float bz = RandUniform(780.0f, 1420.0f);
+            bpos = at(bd, 0.0f, bz);
+            Vec net = SafeUnit(Vec(-bpos.x, 5120.0f - bpos.y, 0.0f));
+            // Coming off the opponent back wall or corner, first move away from that wall.
+            if (net.Dot(inward) < 0.0f)
+                net = SafeUnit(inward * 0.8f + tangent * 0.6f);
+            bvel = net * RandUniform(650.0f, 1050.0f) + Z * RandUniform(450.0f, 900.0f);
+            cpos = bpos - net * RandUniform(110.0f, 230.0f) - Z * RandUniform(180.0f, 280.0f);
+            fwd = SafeUnit(bpos - cpos);
+            cvel = bvel + net * RandUniform(-40.0f, 90.0f) + Z * RandUniform(-40.0f, 110.0f);
+        } else {
+            if (Rand01() < 0.5f) {
+                // Ground approach into the wall curve.
+                float bd = RandUniform(350.0f, 650.0f);
+                bpos = at(bd, 0.0f, RandUniform(105.0f, 160.0f));
+                bvel = -inward * RandUniform(1200.0f, 1650.0f) + tangent * RandUniform(200.0f, 400.0f)
+                     + Z * RandUniform(40.0f, 180.0f);
+                cpos = at(bd + RandUniform(260.0f, 480.0f), -RandUniform(100.0f, 220.0f), 17.5f);
+                Vec diff(bpos.x - cpos.x, bpos.y - cpos.y, 0.0f);
+                fwd = SafeUnit(diff);
+                cvel = fwd * RandUniform(1300.0f, 1800.0f);
+            } else {
+                float bd = RandUniform(300.0f, 950.0f);
+                float bz = RandUniform(780.0f, 1380.0f);
+                bpos = at(bd, 0.0f, bz);
+                bvel = inward * RandUniform(400.0f, 700.0f) + tangent * RandUniform(250.0f, 550.0f)
+                     + Z * RandUniform(850.0f, 1300.0f);
+                cpos = at(std::max(100.0f, bd - RandUniform(50.0f, 200.0f)),
+                          -RandUniform(150.0f, 300.0f), bz - RandUniform(200.0f, 320.0f));
+                fwd = SafeUnit(bpos - cpos);
+                cvel = bvel + fwd * RandUniform(50.0f, 200.0f);
+            }
+        }
+
+        current_wall = type * 2 + (bpos.y < 0.0f ? 0 : 1);
+        if (car->team == Team::ORANGE) {
+            auto mirror = [](Vec& v) { v.x = -v.x; v.y = -v.y; };
+            mirror(bpos); mirror(bvel); mirror(cpos); mirror(cvel); mirror(fwd); mirror(up);
+        }
+        bool noFlip = variant == WallDrillVariant::UnderBallAir && stage >= 2 && Rand01() < 0.45f;
+        SetBall(arena, bpos, bvel);
+        SetCarBasis(car, cpos, cvel, fwd, up,
+                    RandUniform(variant == WallDrillVariant::UnderBallAir ? 80.0f : 75.0f, 100.0f), noFlip);
+        if (carOnWall) {
+            CarState cs = car->GetState();
+            cs.isOnGround = true;
+            cs.hasJumped = false;
+            cs.airTimeSinceJump = 0.0f;
+            car->SetState(cs);
+        }
+    }
+
     void ResetArena(Arena* arena) override {
         arena->ResetToRandomKickoff();
+        current_wall = -1;
         if (arena->_cars.empty()) return;
         Car* car = *arena->_cars.begin();
 
-        const float SW = RLGC::CommonValues::SIDE_WALL_X; // 4096
         const float side = (Rand01() < 0.5f) ? 1.0f : -1.0f;
         const int stage = stagePtr ? stagePtr->load(std::memory_order_relaxed) : 0;
         const WallDrillVariant variant = SampleVariant(stage);
         current_variant = (int)variant;
 
-        if (variant == WallDrillVariant::PoppedOffWall) {
-            // Ball just popped off side wall into reachable mid-air spot heading inward & toward Orange net (+Y).
-            float by = RandUniform(-1600.0f, 2600.0f);
-            float bz = RandUniform(620.0f, 1180.0f);
-            float bx = side * (SW - RandUniform(170.0f, 440.0f));
-            Vec bpos(bx, by, bz);
-            Vec bvel(
-                -side * RandUniform(240.0f, 640.0f),
-                RandUniform(280.0f, 760.0f),
-                RandUniform(240.0f, 580.0f)
-            );
-            SetBall(arena, bpos, bvel);
-
-            bool alreadyJumped = Rand01() < 0.70f;
-            if (alreadyJumped) {
-                // Car airborne just off wall, slightly behind & under ball, nose aimed at ball.
-                Vec cpos(
-                    side * (SW - RandUniform(110.0f, 340.0f)),
-                    by - RandUniform(150.0f, 340.0f),
-                    std::max(380.0f, bz - RandUniform(80.0f, 240.0f))
-                );
-                Vec toBall = bpos - cpos;
-                Vec fwd = (SafeNorm(toBall) > 1e-3f) ? (toBall / SafeNorm(toBall)) : Vec(-side, 0.5f, 0.3f);
-                Vec cvel(
-                    bvel.x + RandUniform(-90.0f, 90.0f),
-                    bvel.y + RandUniform(-80.0f, 120.0f),
-                    bvel.z + RandUniform(-80.0f, 100.0f)
-                );
-                SetCarBasis(car, cpos, cvel, fwd, Vec(0, 0, 1), RandUniform(75.0f, 100.0f));
-            } else {
-                // Car still on wall right behind ball, ready to jump off.
-                Vec cpos(
-                    side * (SW - 18.0f),
-                    by - RandUniform(160.0f, 360.0f),
-                    std::max(350.0f, bz - RandUniform(90.0f, 220.0f))
-                );
-                Vec fwd(0.0f, 0.78f, 0.62f);
-                Vec up(-side, 0.0f, 0.0f);
-                Vec cvel(0.0f, RandUniform(450.0f, 850.0f), RandUniform(350.0f, 650.0f));
-                SetCarBasis(car, cpos, cvel, fwd, up, RandUniform(80.0f, 100.0f));
-            }
-        } else if (variant == WallDrillVariant::RollingUpWall) {
-            // Ball rolling up side wall; car climbing right behind it on the wall.
-            float by = RandUniform(-1800.0f, 2200.0f);
-            float bz = RandUniform(320.0f, 760.0f);
-            Vec bpos(side * (SW - 94.0f), by, bz);
-            Vec bvel(
-                -side * RandUniform(20.0f, 140.0f),
-                RandUniform(380.0f, 780.0f),
-                RandUniform(460.0f, 820.0f)
-            );
-            SetBall(arena, bpos, bvel);
-
-            Vec cpos(
-                side * (SW - 18.0f),
-                by - RandUniform(180.0f, 380.0f),
-                std::max(200.0f, bz - RandUniform(120.0f, 280.0f))
-            );
-            Vec fwd(0.0f, 0.65f, 0.76f);
-            Vec up(-side, 0.0f, 0.0f);
-            Vec cvel(0.0f, bvel.y + RandUniform(-60.0f, 120.0f), bvel.z + RandUniform(-60.0f, 120.0f));
-            SetCarBasis(car, cpos, cvel, fwd, up, RandUniform(75.0f, 100.0f));
-        } else if (variant == WallDrillVariant::UnderBallAir) {
-            // Car airborne right under/behind the ball with boost (ideal for air dribble, flip reset, musty, pogo).
-            float bx = side * RandUniform(400.0f, 3200.0f);
-            float by = RandUniform(-1000.0f, 3000.0f);
-            float bz = RandUniform(780.0f, 1420.0f);
-            Vec bpos(bx, by, bz);
-            // Bias velocity toward Orange net (0, 5120, 450).
-            Vec toNet(RandUniform(-600.0f, 600.0f) - bx, 5120.0f - by, 0.0f);
-            float tn = std::max(1.0f, std::hypot(toNet.x, toNet.y));
-            float horizSpd = RandUniform(350.0f, 780.0f);
-            Vec bvel(
-                (toNet.x / tn) * horizSpd + RandUniform(-120.0f, 120.0f),
-                (toNet.y / tn) * horizSpd + RandUniform(-80.0f, 120.0f),
-                RandUniform(140.0f, 440.0f)
-            );
-            SetBall(arena, bpos, bvel);
-
-            Vec cpos(
-                bx - (toNet.x / tn) * RandUniform(110.0f, 230.0f) + RandUniform(-70.0f, 70.0f),
-                by - (toNet.y / tn) * RandUniform(110.0f, 230.0f) + RandUniform(-70.0f, 70.0f),
-                bz - RandUniform(150.0f, 280.0f)
-            );
-            Vec toBall = bpos - cpos;
-            Vec fwd = (SafeNorm(toBall) > 1e-3f) ? (toBall / SafeNorm(toBall)) : Vec(0, 0.7f, 0.7f);
-            // In Stage C/D, sometimes spawn car without flip (already flipped/double-jumped) so it learns flip resets!
-            bool startNoFlip = (stage >= 2) && (Rand01() < 0.45f);
-            Vec cvel(
-                bvel.x + RandUniform(-70.0f, 70.0f),
-                bvel.y + RandUniform(-70.0f, 70.0f),
-                bvel.z + RandUniform(-40.0f, 110.0f)
-            );
-            SetCarBasis(car, cpos, cvel, fwd, Vec(0, 0, 1), RandUniform(80.0f, 100.0f), startNoFlip);
-        } else if (variant == WallDrillVariant::BallOnCarWall ||
-                   variant == WallDrillVariant::AirDribbleMid ||
-                   variant == WallDrillVariant::ResetReady) {
-            SetMechanicReadyStart(arena, car, variant, side);
+        if ((int)variant <= (int)WallDrillVariant::NearWallMidAir) {
+            SetWallStart(arena, car, variant, stage, side);
         } else {
-            // NearWallMidAir: 50% ground-to-wall curve roll, 50% mid-air approach near wall.
-            if (Rand01() < 0.5f) {
-                float by = RandUniform(-1600.0f, 1800.0f);
-                Vec bpos(side * (SW - RandUniform(140.0f, 480.0f)), by, RandUniform(105.0f, 240.0f));
-                Vec bvel(side * RandUniform(450.0f, 900.0f), RandUniform(350.0f, 750.0f), RandUniform(40.0f, 220.0f));
-                SetBall(arena, bpos, bvel);
-
-                Vec cpos(bpos.x - side * RandUniform(260.0f, 480.0f), by - RandUniform(200.0f, 420.0f), 17.5f);
-                Vec diff2(bpos.x - cpos.x, bpos.y - cpos.y, 0.0f); float d2 = std::max(1e-3f, SafeNorm(diff2)); Vec fwd = diff2 / d2;
-                Vec cvel = fwd * RandUniform(800.0f, 1200.0f);
-                SetCarBasis(car, cpos, cvel, fwd, Vec(0, 0, 1), RandUniform(80.0f, 100.0f));
-            } else {
-                float by = RandUniform(-1200.0f, 2600.0f);
-                float bz = RandUniform(780.0f, 1380.0f);
-                Vec bpos(side * (SW - RandUniform(300.0f, 950.0f)), by, bz);
-                Vec bvel(-side * RandUniform(150.0f, 500.0f), RandUniform(250.0f, 650.0f), RandUniform(150.0f, 450.0f));
-                SetBall(arena, bpos, bvel);
-
-                Vec cpos(
-                    bpos.x + side * RandUniform(150.0f, 360.0f),
-                    by - RandUniform(260.0f, 480.0f),
-                    std::max(350.0f, bz - RandUniform(160.0f, 340.0f))
-                );
-                Vec toBall = bpos - cpos;
-                Vec fwd = (SafeNorm(toBall) > 1e-3f) ? (toBall / SafeNorm(toBall)) : Vec(-side, 0.7f, 0.3f);
-                Vec cvel = fwd * RandUniform(500.0f, 900.0f);
-                SetCarBasis(car, cpos, cvel, fwd, Vec(0, 0, 1), RandUniform(80.0f, 100.0f));
-            }
+            SetMechanicReadyStart(arena, car, variant, side);
         }
     }
 };

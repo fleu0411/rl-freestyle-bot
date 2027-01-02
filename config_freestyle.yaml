@@ -41,9 +41,12 @@ training:
   policy_layer_sizes: [512, 512]
   critic_layer_sizes: [512, 512]
 
-# Curriculum gates. Rates are fractions of ALL completed training attempts.
+# Curriculum gates. Rates exclude the practice starts listed in gate_excluded_starts.
 # WallFreestyleTrainer reads this section directly at startup.
 curriculum_gates:
+  # Practice starts still train and show their own stats, but do not count toward stage gates.
+  # Use [] to count every start.
+  gate_excluded_starts: [BallOnCarWall, AirDribbleMid, ResetReady]
   auto_advance: true
   rolling_window_steps: 40000000
   min_observed_steps: 20000000
@@ -78,6 +81,10 @@ curriculum_gates:
   long_chain_cap: 10
   long_close_chain_reward: 1.75
   no_bounce_dribble_goal_reward: 12.0
+  dodge_touch_window: 0.25          # Seconds after a dodge starts with no touch credit
+  wasted_flip_penalty: 0.60         # Stages A/B: original flip that leads to neither control nor a goal
+  soft_first_touch_reward: 1.0      # Bonus for a soft, close first air touch from below the ball
+  close_momentum_reward: 0.08       # Stages B+: per step, while carrying the close ball toward the net
 
 # Relative starting-position weights for each stage; normalized when sampled.
 start_weights:

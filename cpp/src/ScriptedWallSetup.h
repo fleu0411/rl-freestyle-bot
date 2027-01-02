@@ -1,9 +1,8 @@
 #pragma once
 // Hard-coded wall-roll freestyle setup for RocketSim / GigaLearnCPP trainer.
 // Mirrors rlbot_bot/scripted_wall_setup.py.
-// Drives behind a ground ball, rolls it smoothly up the nearest side wall so it
-// pops off into a reachable airborne spot, then jumps off the wall after it and
-// hands control over to the RL freestyle policy.
+// Drives behind a ground ball, pushes it quickly up the nearest suitable side,
+// back or corner wall, jumps off the wall after it, and hands control to the policy.
 
 #include <algorithm>
 #include <array>
@@ -14,6 +13,7 @@ namespace ScriptedWallSetup {
 constexpr float PI = 3.14159265358979323846f;
 constexpr float SIDE_WALL_X = 4096.0f;
 constexpr float BACK_WALL_Y = 5120.0f;
+constexpr float CORNER_SUM = 8064.0f;
 constexpr float DT = 1.0f / 120.0f;
 
 struct Obs {
@@ -59,15 +59,62 @@ inline float Clamp(float v, float lo, float hi) {
     return std::max(lo, std::min(hi, v));
 }
 
+struct WallTarget {
+    float nx = 1.0f, ny = 0.0f; // Outward wall normal in the canonical blue frame
+    float plane = SIDE_WALL_X;
+    float x = SIDE_WALL_X, y = 0.0f;
+    float distance = 0.0f;
+    int type = 0; // 0 side, 1 back, 2 corner
+};
+
+inline bool SuitableWallPoint(int type, float x, float y) {
+    if (type == 0) return std::fabs(y) <= 3350.0f;
+    if (type == 1) return std::fabs(x) >= 1400.0f && std::fabs(x) <= 2750.0f;
+    return std::fabs(x) >= 3200.0f && std::fabs(x) <= 3800.0f;
+}
+
+// Nearest suitable wall segment, excluding both goal mouths.
+inline WallTarget NearestWall(float x, float y) {
+    WallTarget best;
+    bool found = false;
+    auto consider = [&](int type, float nx, float ny, float plane, float px, float py) {
+        float d = std::hypot(px - x, py - y);
+        if (!found || d < best.distance - 0.01f) {
+            best = WallTarget{nx, ny, plane, px, py, d, type};
+            found = true;
+        }
+    };
+    const float q = 0.70710678f;
+    for (float sx : {1.0f, -1.0f}) {
+        consider(0, sx, 0.0f, SIDE_WALL_X, sx * SIDE_WALL_X, Clamp(y, -3300.0f, 3300.0f));
+    }
+    for (float sy : {1.0f, -1.0f}) {
+        for (float sx : {1.0f, -1.0f}) {
+            consider(1, 0.0f, sy, BACK_WALL_Y, sx * Clamp(sx * x, 1450.0f, 2700.0f), sy * BACK_WALL_Y);
+        }
+    }
+    for (float sx : {1.0f, -1.0f}) {
+        for (float sy : {1.0f, -1.0f}) {
+            float excess = sx * x + sy * y - CORNER_SUM;
+            float px = sx * x - excess * 0.5f;
+            px = Clamp(px, 3250.0f, 3750.0f);
+            consider(2, sx * q, sy * q, CORNER_SUM * q, sx * px, sy * (CORNER_SUM - px));
+        }
+    }
+    return best;
+}
+
 class WallSetupController {
 public:
     bool enabled = true;
     State state = State::IDLE;
-    float side = 1.0f; // +1 right wall (+x), -1 left wall (-x) in canonical blue frame
+    float side = 1.0f;
     int activeTicks = 0;
     int jumpTicks = 0;
     int groundResetTicks = 0;
     bool ballWasPushed = false;
+    WallTarget wall;
+    float pushX = 1.0f, pushY = 0.0f;
 
     void Reset() {
         state = State::IDLE;
@@ -101,24 +148,17 @@ public:
         if (state == State::DONE) {
             if (bz < 180.0f && std::fabs(bvz) < 200.0f && raw.onGround && cz < 60.0f) {
                 groundResetTicks++;
-                if (groundResetTicks >= 96) {
-                    Reset();
-                }
+                if (groundResetTicks >= 96) Reset();
             } else {
                 groundResetTicks = 0;
             }
             return false;
         }
 
-        // Arm from IDLE when ball is on/near ground and car is on ground.
         if (state == State::IDLE) {
             if (bz < 240.0f && std::fabs(bvz) < 350.0f && raw.onGround && cz < 80.0f) {
-                // Choose nearer side wall (bias slightly toward ball's horizontal velocity if near center).
-                if (std::fabs(bx) > 250.0f) {
-                    side = (bx >= 0.0f) ? 1.0f : -1.0f;
-                } else {
-                    side = (bvx >= 0.0f) ? 1.0f : -1.0f;
-                }
+                wall = NearestWall(bx, by);
+                side = wall.nx != 0.0f ? (wall.nx > 0.0f ? 1.0f : -1.0f) : (wall.x >= 0.0f ? 1.0f : -1.0f);
                 state = State::APPROACH;
                 activeTicks = 0;
                 jumpTicks = 0;
@@ -129,19 +169,16 @@ public:
         }
 
         activeTicks++;
-        // Safety timeout: hand off after 6.0 seconds.
         if (activeTicks > 720) {
             state = State::DONE;
             return false;
         }
 
-        // If ball is already popped off the wall and car is airborne, hand off to RL policy.
-        if (state != State::POP_JUMP && bz > 520.0f && std::fabs(bx) < 3880.0f && !raw.onGround && cz > 320.0f) {
-            state = State::DONE;
-            return false;
-        }
+        const float nx = wall.nx, ny = wall.ny;
+        const float bWall = wall.plane - (bx * nx + by * ny);
+        const float cWall = wall.plane - (cx * nx + cy * ny);
+        const float bOut = bvx * nx + bvy * ny;
 
-        // Helper: 2D ground steering toward (tx, ty) at desired speed.
         auto steerGround = [&](float tx, float ty, float targetSpeed, bool allowBoost) {
             float wantYaw = std::atan2(ty - cy, tx - cx);
             float carYaw = std::atan2(fy, fx);
@@ -160,104 +197,132 @@ public:
             }
         };
 
-        // Target point on the side wall forward of the ball (+Y toward Orange net).
-        const float wallX = side * SIDE_WALL_X;
-        const float wallY = Clamp(by + 750.0f, -2600.0f, 3400.0f);
-        float px = wallX - bx;
-        float py = wallY - by;
-        float pLen = std::hypot(px, py);
-        if (pLen < 1e-3f) { px = side; py = 0.4f; pLen = std::hypot(px, py); }
-        px /= pLen;
-        py /= pLen;
+        // Aim almost straight into the chosen wall so speed is converted into upward speed.
+        // Add a small component toward the opponent net when that stays on the same wall.
+        float tx0 = -ny, ty0 = nx;
+        float anchorX = bx + nx * bWall, anchorY = by + ny * bWall;
+        if (wall.type == 1) {
+            // Stay outside the goal mouth: move slightly away from the net.
+            tx0 = anchorX >= 0.0f ? 1.0f : -1.0f;
+            ty0 = 0.0f;
+        } else if (ty0 < 0.0f) {
+            tx0 = -tx0;
+            ty0 = -ty0;
+        }
+        float slant = 0.0f;
+        if (!SuitableWallPoint(wall.type, anchorX + tx0 * 400.0f, anchorY + ty0 * 400.0f))
+            slant = 0.0f;
+        float px = nx + tx0 * slant, py = ny + ty0 * slant;
+        // If the selected point is offset (for example beside the goal mouth), steer toward it.
+        if (wall.type == 1 && std::fabs(bx) < 1400.0f) {
+            px = wall.x - bx;
+            py = wall.y - by;
+        }
+        float pLen = std::max(1e-3f, std::hypot(px, py));
+        px /= pLen; py /= pLen;
+        pushX = px; pushY = py;
+
+        const float toBallLen = std::hypot(bx - cx, by - cy);
+        const float behind = (bx - cx) * px + (by - cy) * py;
+        const float lateralSigned = (cx - bx) * (-py) + (cy - by) * px;
+        const float sideOffset = std::fabs(lateralSigned);
+        const float align = toBallLen > 1e-3f ? behind / toBallLen : 0.0f;
 
         if (state == State::APPROACH) {
-            // If ball is already climbing the wall, transition directly to CLIMB_WALL.
-            if (side * bx > 3500.0f && (bz > 200.0f || bvz > 180.0f)) {
+            if (bWall < 600.0f && (bz > 200.0f || bvz > 180.0f)) {
                 state = State::CLIMB_WALL;
+            } else if (align > 0.80f && sideOffset < 180.0f && toBallLen < 1100.0f) {
+                state = State::ROLL_TO_WALL;
             } else {
-                // Aim behind the ball along the push vector to the wall.
-                float behindX = bx - px * 320.0f;
-                float behindY = by - py * 320.0f;
-                // Keep target inside field bounds.
-                behindX = Clamp(behindX, -3850.0f, 3850.0f);
-                behindY = Clamp(behindY, -4700.0f, 4700.0f);
-
-                // Check alignment behind the ball.
-                float toBallX = bx - cx, toBallY = by - cy;
-                float toBallLen = std::hypot(toBallX, toBallY);
-                float align = (toBallLen > 1e-3f) ? ((toBallX * px + toBallY * py) / toBallLen) : 0.0f;
-                float sideOffset = std::fabs((cx - bx) * (-py) + (cy - by) * px);
-
-                if (align > 0.80f && sideOffset < 200.0f && toBallLen < 950.0f) {
-                    state = State::ROLL_TO_WALL;
-                } else {
-                    // If car is between ball and wall, swing around behind it.
-                    float tx = behindX, ty = behindY;
-                    if (align < 0.2f && toBallLen < 600.0f) {
-                        tx = bx - side * 420.0f;
-                        ty = by - 350.0f;
-                    }
-                    steerGround(tx, ty, 1350.0f, true);
-                    return true;
+                float tx = bx - px * 300.0f, ty = by - py * 300.0f;
+                // Circle around the ball if the car is ahead of it or very close to its side.
+                if (behind < 80.0f && toBallLen < 650.0f) {
+                    float turn = lateralSigned >= 0.0f ? 1.0f : -1.0f;
+                    tx = bx - px * 80.0f + (-py) * turn * 360.0f;
+                    ty = by - py * 80.0f + px * turn * 360.0f;
                 }
+                steerGround(Clamp(tx, -3850.0f, 3850.0f), Clamp(ty, -4850.0f, 4850.0f), 1500.0f, true);
+                return true;
             }
         }
 
         if (state == State::ROLL_TO_WALL) {
-            // Transition to CLIMB_WALL once the ball nears the wall curve or rises.
-            if (side * bx > 3450.0f && (bz > 180.0f || bvz > 120.0f || side * bvx > 350.0f)) {
+            if ((bWall < 650.0f && (bz > 180.0f || bvz > 120.0f)) ||
+                (bWall < 350.0f && bOut > 350.0f)) {
                 state = State::CLIMB_WALL;
                 ballWasPushed = true;
             } else {
-                // Lead the ball slightly so we push it cleanly into the side wall at ~1050 uu/s.
-                float leadT = Clamp(distBall / 1800.0f, 0.03f, 0.25f);
+                float leadT = Clamp(distBall / 2400.0f, 0.02f, 0.20f);
                 float bpx = bx + bvx * leadT;
                 float bpy = by + bvy * leadT;
-                // Aim slightly behind the ball center along the push direction.
-                float tx = bpx - px * 65.0f;
-                float ty = bpy - py * 65.0f;
-                float desiredSpd = (side * bx > 2600.0f) ? 1020.0f : 1120.0f;
-                steerGround(tx, ty, desiredSpd, distBall > 400.0f);
+                float ballAlong = bvx * px + bvy * py;
+                if (ballAlong > 200.0f && distBall < 400.0f) ballWasPushed = true;
+                // Approach efficiently, then slow down for a soft touch so the ball rolls up the wall curve.
+                float desired = distBall > 1400.0f ? 900.0f : (distBall > 1100.0f ? 550.0f : 350.0f);
+                if (ballWasPushed || bOut > 650.0f) {
+                    float cap = 1500.0f;
+                    desired = Clamp(ballAlong + Clamp((distBall - 100.0f) * 2.0f, 150.0f, 650.0f), 800.0f, cap);
+                    if (bWall < 650.0f) desired = std::max(desired, 1600.0f);
+                }
+                steerGround(bpx - px * 20.0f, bpy - py * 20.0f, desired, ballWasPushed && raw.boost > 35.0f);
                 return true;
             }
         }
 
         if (state == State::CLIMB_WALL) {
-            const bool carOnSideWall = (std::fabs(cx) > 3820.0f && std::fabs(ux) > 0.55f);
-            // Predict ball 0.12s ahead on/near wall.
-            float bpx = bx + bvx * 0.12f;
-            float bpy = by + bvy * 0.12f;
-            float bpz = bz + bvz * 0.12f - 0.5f * 650.0f * 0.12f * 0.12f;
+            const bool carOnWall = cz > 200.0f && cWall < 300.0f && -(ux * nx + uy * ny) > 0.55f;
+            // If the ball rebounded off the wall and returned to the floor, collect it again.
+            if (ballWasPushed && bz < 160.0f && bWall > 650.0f && distBall > 500.0f) {
+                wall = NearestWall(bx, by);
+                state = State::APPROACH;
+                ballWasPushed = false;
+                return true;
+            }
+            float bpx = bx + bvx * 0.10f;
+            float bpy = by + bvy * 0.10f;
+            float bpz = bz + bvz * 0.10f - 0.5f * 650.0f * 0.10f * 0.10f;
 
-            // Check if it's time to pop/jump off the wall after the ball!
-            // Trigger when car is high enough on the wall and ball is near/leaving wall above car.
-            bool ballPopped = (bz > 420.0f && (side * bx < 3970.0f || (side * bvx < -80.0f && bz > 380.0f)));
-            bool carReady = (carOnSideWall && cz > 320.0f && distBall < 620.0f);
-            bool closeTap = (carOnSideWall && cz > 420.0f && distBall < 320.0f && bz > 460.0f);
+            bool ballPopped = bz > 500.0f && (bWall > 125.0f || bOut < -80.0f);
+            bool carReady = carOnWall && cz > 340.0f && distBall < 800.0f && cz < bz + 80.0f;
+            bool closeTap = carOnWall && cz > 430.0f && distBall < 330.0f && bz > 560.0f;
+            bool highEnough = carOnWall && bz > 850.0f && cz > 450.0f && distBall < 900.0f;
 
-            if ((carReady && ballPopped) || closeTap || (carOnSideWall && cz > 750.0f && distBall < 700.0f)) {
+            if ((carReady && ballPopped) || closeTap || highEnough) {
                 state = State::POP_JUMP;
                 jumpTicks = 0;
+            } else if (!raw.onGround && cz > 320.0f && bz > 400.0f && cWall < 650.0f) {
+                // The car left the wall without a scripted jump; orient it before handing off.
+                state = State::POP_JUMP;
+                jumpTicks = 12;
             } else {
-                // Drive up the wall toward just below/behind the ball.
-                if (carOnSideWall) {
-                    // Project target direction onto car's local forward/right plane on the wall.
-                    float tx = wallX;
-                    float ty = bpy - 40.0f;
-                    float tz = Clamp(bpz - 60.0f, 200.0f, 1600.0f);
-                    float vx = tx - cx, vy = ty - cy, vz = tz - cz;
+                if (carOnWall) {
+                    float pWall = wall.plane - (bpx * nx + bpy * ny);
+                    float targetX = bpx + nx * pWall;
+                    float targetY = bpy + ny * pWall;
+                    float targetZ = Clamp(bpz - 110.0f, 200.0f, 1600.0f);
+                    float vx = targetX - cx, vy = targetY - cy, vz = targetZ - cz;
                     float fwdDot = vx * fx + vy * fy + vz * fz;
                     float rightDot = vx * rx + vy * ry + vz * rz;
                     float ang = std::atan2(rightDot, std::max(1.0f, fwdDot));
                     out.steer = Clamp(2.4f * ang, -1.0f, 1.0f);
-                    float wantSpd = Clamp(std::sqrt(bvx * bvx + bvy * bvy + bvz * bvz) + 120.0f, 750.0f, 1180.0f);
+                    float ballSpeed = std::sqrt(bvx * bvx + bvy * bvy + bvz * bvz);
+                    float wantSpd = Clamp(std::max(1500.0f, ballSpeed + (distBall > 260.0f ? 250.0f : 80.0f)),
+                                          1400.0f, 1950.0f);
                     out.throttle = (carSpeed < wantSpd) ? 1.0f : 0.45f;
-                    out.boost = (carSpeed < wantSpd - 220.0f && std::fabs(ang) < 0.35f);
+                    out.boost = (carSpeed < wantSpd - 120.0f && std::fabs(ang) < 0.45f && raw.boost > 30.0f);
                 } else {
-                    // Still transitioning from floor onto wall curve.
-                    float tx = wallX;
-                    float ty = Clamp(bpy - 120.0f, -3500.0f, 3800.0f);
-                    steerGround(tx, ty, 1080.0f, distBall > 450.0f);
+                    float pWall = wall.plane - (bpx * nx + bpy * ny);
+                    float targetX = bpx + nx * (pWall + 150.0f);
+                    float targetY = bpy + ny * (pWall + 150.0f);
+                    if (bz < 250.0f && behind > 80.0f) {
+                        targetX = bpx + nx * std::min(pWall + 150.0f, 120.0f);
+                        targetY = bpy + ny * std::min(pWall + 150.0f, 120.0f);
+                    }
+                    steerGround(targetX, targetY, 1900.0f, raw.boost > 30.0f);
+                    if (!raw.onGround) {
+                        // Stay in contact while crossing the curved base of the wall.
+                        out.pitch = -0.3f;
+                    }
                 }
                 return true;
             }
@@ -265,29 +330,52 @@ public:
 
         if (state == State::POP_JUMP) {
             jumpTicks++;
-            // Hold jump for 10 ticks (~83 ms) to get a clean wall detach, orienting nose toward ball.
+            // One wall jump only. Release jump and keep it released so the flip remains available.
             out.jump = (jumpTicks <= 10);
-            out.throttle = 1.0f;
+            out.throttle = (bz - cz > 130.0f || cvz < bvz) ? 1.0f : 0.0f;
 
-            // Compute local pitch/yaw toward ball so the car detaches facing the ball.
             float len = std::max(1.0f, distBall);
             float dx = dxBall / len, dy = dyBall / len, dz = dzBall / len;
             float localRight = dx * rx + dy * ry + dz * rz;
             float localUp = dx * ux + dy * uy + dz * uz;
-            out.yaw = Clamp(2.5f * localRight, -1.0f, 1.0f);
-            out.pitch = Clamp(-2.0f * localUp, -1.0f, 1.0f);
-            // Gentle air-roll to level car upright after detaching from wall.
-            out.roll = Clamp(side * 0.7f, -1.0f, 1.0f);
-            out.boost = (jumpTicks >= 6 && distBall > 220.0f);
+            float localForward = dx * fx + dy * fy + dz * fz;
+            out.yaw = Clamp(3.0f * localRight, -1.0f, 1.0f);
+            out.pitch = Clamp(3.0f * localUp, -1.0f, 1.0f);
 
-            if (jumpTicks >= 14) {
+            // Roll toward the nose-up training orientation: car roof faces mostly upward.
+            // Positive roll is resolved by the sign of the desired roof direction on the car's right.
+            Vec3 desired = DesiredUp(fx, fy, fz, -nx, -ny);
+            float rollRight = desired.x * rx + desired.y * ry + desired.z * rz;
+            out.roll = localForward > 0.8f ? Clamp(1.2f * rollRight, -1.0f, 1.0f) : 0.0f;
+
+            float carToward = (cvx - bvx) * dx + (cvy - bvy) * dy + (cvz - bvz) * dz;
+            out.boost = jumpTicks >= 6 && distBall > 330.0f && carToward < 150.0f &&
+                        localForward > 0.6f && raw.boost > 30.0f;
+
+            bool oriented = localForward > 0.94f && !raw.onGround;
+            if ((jumpTicks >= 15 && oriented) || jumpTicks >= 40 ||
+                (jumpTicks >= 12 && !raw.onGround && distBall < 155.0f)) {
                 state = State::DONE;
+                out = Controls{};
                 return false;
             }
             return true;
         }
 
         return false;
+    }
+
+private:
+    struct Vec3 { float x, y, z; };
+    static Vec3 DesiredUp(float fx, float fy, float fz, float inX, float inY) {
+        // Same convention as the training starts: project world up perpendicular to the nose.
+        Vec3 u{-fx * fz, -fy * fz, 1.0f - fz * fz};
+        float n = std::sqrt(u.x * u.x + u.y * u.y + u.z * u.z);
+        if (n < 0.15f) {
+            if (fz >= 0.0f) return Vec3{-inX, -inY, 0.0f};
+            return Vec3{inX, inY, 0.0f};
+        }
+        return Vec3{u.x / n, u.y / n, u.z / n};
     }
 };
 

@@ -53,6 +53,8 @@ footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color
 @media(max-width:480px){main{padding:18px 12px 28px}header{align-items:flex-start;gap:8px;margin-bottom:22px}.brand{gap:10px}.logo{width:36px;height:36px;border-radius:11px;flex-shrink:0}h1{font-size:20px;letter-spacing:-.5px}.sub{font-size:11px}.badge{font-size:11px;padding:5px 9px}.updated{font-size:10px}.card{padding:17px;border-radius:15px}.big{font-size:35px}.hero .big{font-size:44px}.overview{gap:10px}.unit{font-size:13px}.stage{padding:11px;gap:8px}.letter{width:26px;height:26px;flex-basis:26px}.stage .name{font-size:12px}.gates{grid-template-columns:1fr;gap:17px}.metrics{gap:10px}.metric{padding:15px}.metric .label{min-height:30px}.metricvalue{font-size:27px}.chartcard{padding:17px 13px 10px}section{margin-top:23px}footer{flex-direction:column;gap:4px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
 .tablewrap{overflow-x:auto}.starttable{width:100%;border-collapse:collapse;font-size:12px;text-align:left}.starttable th{font-weight:500;color:var(--muted);padding:10px;vertical-align:bottom}.starttable td{padding:11px 10px;border-top:1px solid rgba(128,128,128,.2);white-space:nowrap;font-variant-numeric:tabular-nums}.variant span:last-child{text-align:right}
+.totals{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}.totals .big{font-size:36px;letter-spacing:-1px;overflow-wrap:anywhere}
+@media(max-width:650px){.totals{grid-template-columns:1fr}.totals .big{font-size:30px}}
 </style>
 </head>
 <body>
@@ -63,6 +65,10 @@ footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color
  <div class="live"><div id="status" class="badge warn"><span class="dot"></span><span id="statusText">Connecting</span></div><div class="updated" id="updated">Loading training data…</div></div>
 </header>
 <div class="alert" id="alert" role="status"></div>
+<div class="totals" aria-label="Totals for the whole training run">
+ <div class="card hero"><div class="label">Total game time simulated</div><div class="big" id="simulatedTime">—</div><div class="hint">All simulated time across the training steps</div></div>
+ <div class="card"><div class="label">Total attempts</div><div class="big" id="totalAttempts">—</div><div class="hint" id="totalAttemptsHint">Across all restarts</div></div>
+</div>
 <div class="overview">
  <div class="card hero"><div class="label">Total training steps</div><div class="big" id="steps">—</div><div class="hint" id="exactSteps">Waiting for data</div></div>
  <div class="card"><div class="label">Training speed</div><div class="big" id="speed">—</div><div class="hint">Steps per second</div></div>
@@ -74,6 +80,7 @@ footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color
   <div class="progresshead"><h2>Progress to next stage</h2><span class="hint" id="nextStage"></span></div>
   <div class="gates" id="gates"><div class="empty">Loading…</div></div>
   <div class="note" id="gateNote"></div>
+  <details id="allStartsDetails" hidden><summary>Compare with all starts, including practice starts</summary><div id="allStarts"></div></details>
   <details id="otherDetails" hidden><summary>Other stage requirements</summary><div class="gates" id="otherGates"></div></details>
  </div>
 </section>
@@ -87,6 +94,18 @@ footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color
    <th>Well-placed no-bounce goal<br>once it has control</th>
    <th>Touch after flip reset<br>after a reset / overall</th>
   </tr></thead><tbody id="starts"></tbody></table></div>
+ </div>
+</section>
+<section id="wallsSection" hidden>
+ <div class="card">
+  <div class="sectionhead"><h2>Wall positions</h2><span class="hint">Original starts only; all of these count toward stage progress</span></div>
+  <div class="tablewrap"><table class="starttable"><thead><tr>
+   <th>Wall</th><th>Attempts</th><th>Controlled</th>
+   <th>5+ touch air dribble<br>control / overall</th>
+   <th>No-bounce goal<br>control / overall</th>
+   <th>Well-placed no-bounce goal<br>once it has control</th>
+   <th>Touch after flip reset<br>after a reset / overall</th>
+  </tr></thead><tbody id="walls"></tbody></table></div>
  </div>
 </section>
 <section>
@@ -189,6 +208,10 @@ chartDefs.forEach((c,i)=>{
 function badge(label,cls){$("status").className="badge "+cls;text("statusText",label)}
 function render(d){
  const s=d.stats||{};
+ const totals=d.totals||{};
+ text("simulatedTime",ok(totals.simulated_hours)?Math.round(totals.simulated_hours).toLocaleString("en-US")+" hrs ("+Math.round(totals.simulated_hours/24).toLocaleString("en-US")+" days)":"—");
+ text("totalAttempts",ok(totals.attempts)?(totals.attempts_estimated?"≈":"")+Math.round(totals.attempts).toLocaleString("en-US"):"—");
+ text("totalAttemptsHint",totals.attempts_estimated?"Across all restarts; earlier attempts are partly estimated":"Across all restarts");
  text("steps",compact(d.steps));text("exactSteps",ok(d.steps)?Number(d.steps).toLocaleString("en-US")+" steps":"");
  text("speed",compact(d.steps_per_sec));text("stage",d.stage);text("stageName",d.stages[d.stage_idx].name);
  put("stages",d.stages.map((st,i)=>'<div class="stage '+(i===d.stage_idx?"active":i<d.stage_idx?"done":"")+'"><div class="letter">'+(i<d.stage_idx?"✓":esc(st.id))+'</div><div><div class="name">'+esc(st.name)+'</div><div class="state">'+(i===d.stage_idx?"Current stage":i<d.stage_idx?"Completed":"Upcoming")+'</div></div></div>').join(""));
@@ -215,7 +238,7 @@ function render(d){
  $("otherDetails").hidden=!other.length;gates("otherGates",other);
  const starts=d.starts||[];
  $("startsSection").hidden=!starts.length;
- put("starts",starts.map(v=>{
+ const startRows=list=>list.map(v=>{
   const has=ok(v.episodes)&&v.episodes>0;
   const controlled=first(v.controlled_attempt_rate,v.gate_a2_rate);
   const pair=(c,o,den)=>has?pct(den>0?c:null)+" / "+pct(o):"—";
@@ -224,7 +247,16 @@ function render(d){
    esc(pair(v.nobounce_goal_given_control_rate,v.nobounce_goal_rate,v.controlled_attempts))+'</td><td>'+
    esc(has&&v.controlled_attempts>0?pct(v.placed_goal_given_control_rate):"—")+'</td><td>'+
    esc(pair(v.reset_touch_given_reset_rate,v.reset_touch_rate,v.reset_attempts))+'</td></tr>';
- }).join(""));
+  }).join("");
+ put("starts",startRows(starts));
+ const walls=d.walls||[];
+ $("wallsSection").hidden=!walls.length;
+ put("walls",startRows(walls));
+ const comparisons=d.all_start_comparisons||[];
+ $("allStartsDetails").hidden=!comparisons.length;
+ put("allStarts",comparisons.map(v=>'<div class="variant"><span>'+esc(v.label)+'</span><span>'+esc(pct(v.counted))+' counted · '+esc(pct(v.all))+' all starts</span></div>').join("")+
+   (ok(d.dodge_air_touch_share)?'<div class="hint">Since restart: '+esc(pct(d.dodge_air_touch_share))+' of air touches and '+esc(pct(d.first_air_dodge_share))+' of first air touches used the original flip.</div>':""));
+ if(comparisons.length)text("gateNote",$("gateNote").textContent+" Stage progress excludes practice starts.");
  const air=first(s.rolling_air_touches_per_ep,s.air_touches_per_ep);
  const chain=first(s.rolling_avg_air_dribble_chain,s.avg_air_dribble_chain);
  const nb=first(s.nobounce_goal_rate,s.no_bounce_dribble_goal_rate);
