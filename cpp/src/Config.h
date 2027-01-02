@@ -156,6 +156,13 @@ struct KitConfig {
         {"fs_flick_or_musty_touch_w", 1.0f}, {"fs_wall_takeoff_touch_w", 0.4f},
     };
 
+    // Replay starting positions. Shares are absolute episode probabilities.
+    // 0 replay share keeps the previous kickoff/drill curriculum unchanged.
+    float replay_start_share = 0.0f;
+    float kickoff_start_share = 0.65f;
+    float drill_start_share = 0.10f;
+    std::string replay_states_path;
+
     CurriculumConfig curriculum;
     RewardScheduleConfig reward_schedule;
     SpaceAwarenessConfig space_awareness;
@@ -348,6 +355,10 @@ struct KitConfig {
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {
                         if (key == "enabled") curriculum.enabled = ParseBool(val);
+                        else if (key == "replay_start_share") replay_start_share = std::stof(val);
+                        else if (key == "kickoff_start_share") kickoff_start_share = std::stof(val);
+                        else if (key == "drill_start_share") drill_start_share = std::stof(val);
+                        else if (key == "replay_states_path") replay_states_path = val;
                         else if (key == "stage_2_start_ts") curriculum.stage_2_start_ts = std::stoll(val);
                         else if (key == "stage_3_start_ts") curriculum.stage_3_start_ts = std::stoll(val);
                         else if (key == "stage_4_start_ts") curriculum.stage_4_start_ts = std::stoll(val);

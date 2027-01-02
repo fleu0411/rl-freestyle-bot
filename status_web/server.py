@@ -308,7 +308,7 @@ class Cache:
                 "nexto_evals": evals,
                 "latest_eval": latest_eval,
                 "best_eval": best_eval,
-                "eval_schedule": "2000 × 180s head-to-head matches vs frozen original Nexto, golden-goal overtime (max 5 min), every 50M steps (with 95% Wilson range)",
+                "eval_schedule": "10000 × 180s head-to-head matches vs frozen original Nexto, golden-goal overtime (max 5 min), every 100M steps (with 95% Wilson range)",
                 "overtime_calibration": safe_json(FLEUBOT_DATA / "nexto_overtime_calibration.json"),
                 "eval_status": safe_json(FLEUBOT_DATA / "nexto_eval_status.json"),
                 "eval_progress": safe_json(FLEUBOT_DATA / "nexto_eval_progress.json"),

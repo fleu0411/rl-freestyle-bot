@@ -23,7 +23,8 @@ enum class ScenarioKind : int {
     WallUnderBall = 3,
     AirDribbleSetup = 4,
     HighAerialReset = 5,
-    Count = 6
+    Replay = 6,
+    Count = 7
 };
 
 inline const char* ScenarioName(ScenarioKind k) {
@@ -34,6 +35,7 @@ inline const char* ScenarioName(ScenarioKind k) {
         case ScenarioKind::WallUnderBall: return "wall_under_ball";
         case ScenarioKind::AirDribbleSetup: return "air_dribble_setup";
         case ScenarioKind::HighAerialReset: return "high_aerial_reset";
+        case ScenarioKind::Replay: return "replay";
         default: return "kickoff";
     }
 }
@@ -99,7 +101,7 @@ struct StatsTracker {
     std::atomic<int64_t> games_goal{0};
     std::atomic<int64_t> games_timeout{0};
     std::atomic<int64_t> games_stage[4] = {{0}, {0}, {0}, {0}};
-    std::atomic<int64_t> games_scenario[6] = {{0}, {0}, {0}, {0}, {0}, {0}};
+    std::atomic<int64_t> games_scenario[7] = {{0}, {0}, {0}, {0}, {0}, {0}, {0}};
 
     // Running averages (per reporting window)
     std::atomic<int64_t> speed_samples{0};
@@ -125,7 +127,7 @@ struct StatsTracker {
         games.fetch_add(1, std::memory_order_relaxed);
         if (scenario == ScenarioKind::Kickoff)
             games_1v1.fetch_add(1, std::memory_order_relaxed);
-        else
+        else if (scenario != ScenarioKind::Replay)
             games_drills.fetch_add(1, std::memory_order_relaxed);
 
         if (goal_ended)

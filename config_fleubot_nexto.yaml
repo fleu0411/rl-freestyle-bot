@@ -75,6 +75,11 @@ ppo:
 
 curriculum:
   enabled: true
+  # Episode starts: 65% kickoff, 25% high-rank 1v1 replay states, 10% existing drills.
+  replay_start_share: 0.25
+  kickoff_start_share: 0.65
+  drill_start_share: 0.10
+  replay_states_path: "/root/rl-freestyle-bot/replay_starts/replay_states.bin"
   stage_2_start_ts: 0
   stage_3_start_ts: 0
   stage_4_start_ts: 0

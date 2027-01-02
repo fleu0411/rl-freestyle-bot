@@ -2,6 +2,10 @@
 
 #include <cmath>
 #include <random>
+#include <fstream>
+#include <mutex>
+#include <cstdint>
+#include <stdexcept>
 #include <vector>
 #include <RLGymCPP/CommonValues.h>
 #include <RLGymCPP/StateSetters/StateSetter.h>
@@ -9,6 +13,71 @@
 #include "StatsTracker.h"
 
 namespace Freestyle {
+
+
+struct ReplayStartState {
+    float v[47];
+};
+static_assert(sizeof(ReplayStartState) == 47 * sizeof(float), "replay state packing");
+
+inline std::vector<ReplayStartState>& ReplayStates() {
+    static std::vector<ReplayStartState> states;
+    return states;
+}
+
+inline void LoadReplayStates(const std::string& path) {
+    static std::once_flag once;
+    std::call_once(once, [&]() {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) throw std::runtime_error("Cannot open replay states: " + path);
+        char magic[4];
+        in.read(magic, 4);
+        if (!in || std::string(magic, 4) != "RPL1")
+            throw std::runtime_error("Replay states file has bad magic: " + path);
+        uint32_t count = 0;
+        in.read(reinterpret_cast<char*>(&count), 4);
+        if (!in || count == 0) throw std::runtime_error("Replay states file is empty: " + path);
+        auto& states = ReplayStates();
+        states.resize(count);
+        in.read(reinterpret_cast<char*>(states.data()), (std::streamsize)count * sizeof(ReplayStartState));
+        if (!in) throw std::runtime_error("Replay states file is truncated: " + path);
+        std::cout << "[ReplayStarts] loaded " << states.size() << " states from " << path << std::endl;
+    });
+}
+
+inline void ApplyReplayState(Arena* arena, const ReplayStartState& st) {
+    const float* v = st.v;
+    BallState bs = arena->ball->GetState();
+    bs.pos = Vec(v[0], v[1], v[2]);
+    bs.vel = Vec(v[3], v[4], v[5]);
+    bs.angVel = Vec(v[6], v[7], v[8]);
+    arena->ball->SetState(bs);
+
+    auto applyCar = [&](Car* car, int off) {
+        CarState cs = car->GetState();
+        cs.pos = Vec(v[off], v[off+1], v[off+2]);
+        cs.vel = Vec(v[off+3], v[off+4], v[off+5]);
+        cs.angVel = Vec(v[off+6], v[off+7], v[off+8]);
+        cs.rotMat.forward = Vec(v[off+9], v[off+10], v[off+11]);
+        cs.rotMat.right = Vec(v[off+12], v[off+13], v[off+14]);
+        cs.rotMat.up = Vec(v[off+15], v[off+16], v[off+17]);
+        cs.boost = std::clamp(v[off+18], 0.0f, 100.0f);
+        cs.isDemoed = false;
+        cs.demoRespawnTimer = 0;
+        bool airborne = cs.pos.z > 45.0f;
+        cs.isOnGround = !airborne;
+        cs.hasJumped = airborne;
+        cs.hasDoubleJumped = false;
+        cs.hasFlipped = false;
+        cs.isJumping = false;
+        cs.isFlipping = false;
+        car->SetState(cs);
+    };
+    for (Car* car : arena->_cars) {
+        if (car->team == Team::BLUE) applyCar(car, 9);
+        else applyCar(car, 28);
+    }
+}
 
 class FreestyleCurriculumSetter : public RLGC::StateSetter {
 public:
@@ -154,6 +223,43 @@ public:
         constexpr float PI = 3.14159265358979323846f;
         int stage = 1;
         ScenarioKind scenario = ChooseScenario(stage);
+        bool useReplay = false;
+        if (cfg.replay_start_share > 0.0f && !ReplayStates().empty()) {
+            float kick = std::max(0.0f, cfg.kickoff_start_share);
+            float replay = std::max(0.0f, cfg.replay_start_share);
+            float drill = std::max(0.0f, cfg.drill_start_share);
+            float total = kick + replay + drill;
+            if (total > 0.0f) {
+                float r = RandUniform(0.0f, total);
+                if (r < kick) {
+                    scenario = ScenarioKind::Kickoff;
+                } else if (r < kick + replay) {
+                    scenario = ScenarioKind::Replay;
+                    useReplay = true;
+                } else if (scenario == ScenarioKind::Kickoff) {
+                    const auto& p = cfg.curriculum.stages[std::clamp(stage - 1, 0, 3)];
+                    float drills[5] = {
+                        std::max(0.0f, p.ground_dribble_recovery),
+                        std::max(0.0f, p.wall_roll_setup),
+                        std::max(0.0f, p.wall_under_ball),
+                        std::max(0.0f, p.air_dribble_setup),
+                        std::max(0.0f, p.high_aerial_reset),
+                    };
+                    float dt = 0.0f;
+                    for (float w : drills) dt += w;
+                    if (dt <= 0.0f) scenario = ScenarioKind::GroundDribbleRecovery;
+                    else {
+                        float rr = RandUniform(0.0f, dt);
+                        float acc = 0.0f;
+                        scenario = ScenarioKind::GroundDribbleRecovery;
+                        for (int i = 0; i < 5; ++i) {
+                            acc += drills[i];
+                            if (rr <= acc) { scenario = (ScenarioKind)(i + 1); break; }
+                        }
+                    }
+                }
+            }
+        }
         if (arenaMeta) {
             arenaMeta->scenario = scenario;
             arenaMeta->stage = stage;
@@ -161,6 +267,13 @@ public:
 
         // Clean kickoff baseline so boost pads / timers are valid
         arena->ResetToRandomKickoff();
+
+        if (useReplay) {
+            const auto& states = ReplayStates();
+            std::uniform_int_distribution<size_t> pick(0, states.size() - 1);
+            ApplyReplayState(arena, states[pick(rng)]);
+            return;
+        }
 
         if (scenario == ScenarioKind::Kickoff)
             return;

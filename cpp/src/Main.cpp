@@ -438,6 +438,15 @@ int main(int argc, char* argv[]) {
                   << " | extraMlpWidth=" << g_cfg.nexto_extra_mlp_width << "\n";
     }
 
+    if (g_cfg.replay_start_share > 0.0f) {
+        if (g_cfg.replay_states_path.empty())
+            throw std::runtime_error("replay_start_share is set but replay_states_path is empty");
+        LoadReplayStates(g_cfg.replay_states_path);
+        std::cout << "[ReplayStarts] mix kickoff=" << g_cfg.kickoff_start_share
+                  << " replay=" << g_cfg.replay_start_share
+                  << " drills=" << g_cfg.drill_start_share << std::endl;
+    }
+
     auto* learner = new Learner(EnvCreateFunc, lcfg, StepCallback);
     if (g_cfg.nexto_mode && g_cfg.critic_warmup_steps > 0 && (int64_t)learner->totalTimesteps >= g_cfg.critic_warmup_steps) {
         g_policyUnfrozen.store(true);

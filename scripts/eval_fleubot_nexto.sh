@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (2000 x 180s [3-minute] matches).
-# Runs once on the first checkpoint at/after the 350M reset (baseline check) and then at every 50M boundary.
+# Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (10000 x 180s [3-minute] matches).
+# Runs once on the first checkpoint at/after the 350M reset (baseline check) and then at every 100M boundary.
 # Also runs the automatic eval guard (best checkpoint, rollback after 2 bad evals).
-# STEP=50000000 MATCHES=2000 MATCH_SECS=180
+# STEP=100000000 MATCHES=10000 MATCH_SECS=180
 set -u
 cd /root/rl-freestyle-bot-nexto || exit 1
 export LD_LIBRARY_PATH="/opt/conda/lib/python3.11/site-packages/torch/lib:/opt/conda/lib:$LD_LIBRARY_PATH"
@@ -21,8 +21,9 @@ JSONL = DATA / "nexto_evals.jsonl"
 DETAILS = ROOT / "fleubot_nexto_eval_details.log"
 STATUS = DATA / "nexto_eval_status.json"
 PROGRESS = DATA / "nexto_eval_progress.json"
-STEP = 50000000
-MATCHES = 2000
+STEP = 100000000
+MATCHES = 10000
+EVAL_BATCH = 2000
 MATCH_SECS = 180
 RESET_MIN_STEPS = 350400512
 THREADS = 16
@@ -164,7 +165,7 @@ def run_eval(ckpt, snap, device):
     env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     cmd = ["nice", "-n", "10", str(BINARY), "--cand", str(snap), "--base", str(BASE),
            "--meshes", "collision_meshes", "--matches", str(MATCHES), "--seconds", str(MATCH_SECS),
-           "--device", device, "--threads", str(THREADS), "--batch-size", str(MATCHES),
+           "--device", device, "--threads", str(THREADS), "--batch-size", str(min(MATCHES, EVAL_BATCH)),
            "--progress-file", str(PROGRESS), "--overtime-seconds", str(OVERTIME_SECS),
            "--games-file", str(Path(snap) / "games.jsonl")]
     lines = []
@@ -309,11 +310,11 @@ GUARD_STATE = DATA / "nexto_guard_state.json"
 GUARD_LOG = DATA / "nexto_rollbacks.jsonl"
 GUARD_BEST = ROOT / "checkpoints_fleubot_nexto_guard_best"
 GUARD_PENDING = DATA / "nexto_guard_pending_rollback.json"
-GUARD_MARGIN = 0.04
+GUARD_MARGIN = 0.035  # one eval more than 3.5 points below reference rolls back
 # Sustained decline: two evals in a row each at least this far below the reference.
-GUARD_SUSTAINED_MARGIN = 0.02
+GUARD_SUSTAINED_MARGIN = 0.02  # two consecutive evals more than 2 points below reference
 # A single 2000-game eval confirms a new best if it beats the confirmed best by at least this much.
-GUARD_BEST_CLEAR_MARGIN = 0.02
+GUARD_BEST_CLEAR_MARGIN = 0.01  # one 10000-game eval at least 1 point above reference confirms a new best
 GUARD_PENDING_DIR = ROOT / "checkpoints_fleubot_nexto_guard_candidate"
 FORCE_EVAL = DATA / "nexto_eval_force.json"
 CONFIG = CODE / "config_fleubot_nexto.yaml"
@@ -470,16 +471,19 @@ def guard_after_eval(ckpt, rec):
         return
     if ckpt < int(g.get("start_steps", 0)):
         return
+    if rec.get("one_off"):
+        log(f"guard: skipping one-off eval {ckpt}")
+        return
     if g.get("overtime") and not (rec.get("overtime") or {}).get("enabled"):
         log(f"guard: skipping eval {ckpt}; guard is based on overtime evals and this eval has no overtime")
         return
     wr = float(rec["win_rate"])
     baseline = float(g.get("baseline_win_rate", 0.39))
     confirmed = float(g.get("confirmed_best_win_rate", baseline))
-    ref = max(baseline, confirmed)
+    ref = confirmed
     threshold = ref - GUARD_MARGIN
 
-    if wr > confirmed:
+    if wr >= confirmed + GUARD_BEST_CLEAR_MARGIN:
         if wr >= confirmed + GUARD_BEST_CLEAR_MARGIN:
             try:
                 guard_copy(ckpt, GUARD_BEST)
@@ -544,8 +548,8 @@ def guard_after_eval(ckpt, rec):
     log_guard_event({"event": "check", "steps": ckpt, "win_rate": wr, "reference": ref,
                      "threshold": round(threshold, 4), "bad_streak": g["bad_streak"],
                      "sustained_threshold": round(sustained_threshold, 4), "sustained": sustained})
-    if g["bad_streak"] >= 2:
-        do_rollback(g, ckpt, f"2 evals in a row below {threshold:.3f} (eval {wr:.3f})")
+    if wr < ref - GUARD_MARGIN:
+        do_rollback(g, ckpt, f"single eval more than 3.5 points below reference {ref:.3f} (eval {wr:.3f})")
     elif sustained:
         do_rollback(g, ckpt, f"sustained decline: 2 evals in a row below {sustained_threshold:.3f} (last {float(recent[-2]['win_rate']):.3f}, {wr:.3f})")
 
