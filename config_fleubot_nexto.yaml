@@ -27,7 +27,7 @@ nexto:
   # KL penalty toward frozen original Nexto (KL(current || original)).
   kl_anchor: true
   kl_coef: 0.03
-  kl_anchor_path: "/root/rl-freestyle-bot-nexto/frozen_nexto_original"
+  kl_anchor_path: "/root/rl-freestyle-bot-nexto/frozen_fleubot_1900M"
   # Nexto fine-tune reward rebalance (Jan 1 2027): winning matters much more, farmable shaping cut.
   goal_w: 30.0
   concede_w: 15.0
