@@ -20,11 +20,15 @@ using namespace Freestyle;
 static void PrintUsage(const char* prog) {
     std::cout << "Usage:\n"
               << "  " << prog << " --export-baseline <nexto-model.pt> <out_dir>\n"
+              << "  " << prog << " --export-grown <base_pt_or_dir> <out_dir> [--extra-blocks N] [--extra-mlp-width W]\n"
               << "  " << prog << " --cand <cand_ckpt_dir> --base <nexto-model.pt_or_dir> --meshes <meshes_dir> [--matches 16] [--seconds 60]\n";
 }
 
 int main(int argc, char* argv[]) {
     std::string exportPt, exportDir;
+    std::string exportGrownSrc, exportGrownDir;
+    int extraBlocks = 0;
+    int extraMlpWidth = 0;
     std::string candPath, basePath, meshesPath = "collision_meshes";
     int numMatches = 16;
     int matchSeconds = 60;
@@ -38,6 +42,13 @@ int main(int argc, char* argv[]) {
         if (a == "--export-baseline") {
             exportPt = nextVal();
             exportDir = nextVal();
+        } else if (a == "--export-grown") {
+            exportGrownSrc = nextVal();
+            exportGrownDir = nextVal();
+        } else if (a == "--extra-blocks") {
+            extraBlocks = std::stoi(nextVal());
+        } else if (a == "--extra-mlp-width") {
+            extraMlpWidth = std::stoi(nextVal());
         } else if (a == "--cand") candPath = nextVal();
         else if (a == "--base") basePath = nextVal();
         else if (a == "--meshes") meshesPath = nextVal();
@@ -58,6 +69,22 @@ int main(int argc, char* argv[]) {
         std::filesystem::create_directories(exportDir);
         m.Save(exportDir, false);
         std::cout << "Exported baseline Nexto to " << exportDir << " (parity maxDiff=" << maxDiff << ")\n";
+        return 0;
+    }
+
+    if (!exportGrownSrc.empty()) {
+        NextoPolicyModel m("policy", mcfg, torch::kCPU, 37, extraBlocks, extraMlpWidth);
+        if (std::filesystem::is_directory(exportGrownSrc)) {
+            m.Load(exportGrownSrc, false, true);
+        } else {
+            float maxDiff = m.net->LoadFromTorchScript(exportGrownSrc);
+            std::cout << "Loaded TorchScript into grown model (parity maxDiff=" << maxDiff << ")\n";
+        }
+        std::filesystem::create_directories(exportGrownDir);
+        m.Save(exportGrownDir, false);
+        std::cout << "Exported grown Nexto (extra_blocks=" << extraBlocks
+                  << ", extra_mlp_width=" << extraMlpWidth
+                  << ", params=" << m.net->CountParams() << ") to " << exportGrownDir << "\n";
         return 0;
     }
 

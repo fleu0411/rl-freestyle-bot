@@ -405,7 +405,7 @@ int main(int argc, char* argv[]) {
             GGL::ModelConfig fullPolicyCfg = policyConfig;
             fullPolicyCfg.numInputs = obsSize;
             fullPolicyCfg.numOutputs = numActions;
-            auto* policyModel = new NextoPolicyModel("policy", fullPolicyCfg, device, nEntities);
+            auto* policyModel = new NextoPolicyModel("policy", fullPolicyCfg, device, nEntities, g_cfg.nexto_extra_blocks, g_cfg.nexto_extra_mlp_width);
             if (!hasExistingCkpt) {
                 float maxDiff = policyModel->net->LoadFromTorchScript(weightsPath);
                 std::cout << "[NextoFineTune] Loaded pretrained Nexto weights from " << weightsPath.string()
@@ -426,7 +426,9 @@ int main(int argc, char* argv[]) {
                   << " | criticWarmup=" << g_cfg.critic_warmup_steps
                   << " | policyLR=" << g_cfg.policy_lr
                   << " | criticLR=" << g_cfg.critic_lr
-                  << " | targetKL=" << g_cfg.target_kl << "\n";
+                  << " | targetKL=" << g_cfg.target_kl
+                  << " | extraBlocks=" << g_cfg.nexto_extra_blocks
+                  << " | extraMlpWidth=" << g_cfg.nexto_extra_mlp_width << "\n";
     }
 
     auto* learner = new Learner(EnvCreateFunc, lcfg, StepCallback);

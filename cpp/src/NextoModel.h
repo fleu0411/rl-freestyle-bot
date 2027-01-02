@@ -4,14 +4,18 @@
 #include <torch/torch.h>
 #include <ATen/autocast_mode.h>
 #include <ATen/Context.h>
+#include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <torch/script.h>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "NextoAction.h"
@@ -19,7 +23,56 @@
 
 namespace Freestyle {
 
+struct NextoArchConfig {
+    int nEntities = 37;
+    int extraBlocks = 0;
+    int extraMlpWidth = 0;
+
+    bool operator==(const NextoArchConfig& o) const {
+        return nEntities == o.nEntities && extraBlocks == o.extraBlocks && extraMlpWidth == o.extraMlpWidth;
+    }
+    bool operator!=(const NextoArchConfig& o) const { return !(*this == o); }
+};
+
+inline int ParseJsonIntField(const std::string& json, const std::string& key, int defaultVal) {
+    std::string pat = "\"" + key + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string::npos) return defaultVal;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string::npos) return defaultVal;
+    pos++;
+    while (pos < json.size() && std::isspace((unsigned char)json[pos])) pos++;
+    if (pos >= json.size()) return defaultVal;
+    try {
+        return std::stoi(json.substr(pos));
+    } catch (...) {
+        return defaultVal;
+    }
+}
+
+inline NextoArchConfig ReadNextoMeta(const std::filesystem::path& folder, NextoArchConfig defaults = {}) {
+    NextoArchConfig cfg = defaults;
+    std::filesystem::path metaPath = folder / "NEXTO_META.json";
+    if (!std::filesystem::exists(metaPath)) {
+        return cfg;
+    }
+    std::ifstream in(metaPath);
+    if (!in) return cfg;
+    std::stringstream ss;
+    ss << in.rdbuf();
+    std::string text = ss.str();
+    cfg.nEntities = ParseJsonIntField(text, "n_entities", defaults.nEntities);
+    cfg.extraBlocks = ParseJsonIntField(text, "extra_blocks", 0);
+    cfg.extraMlpWidth = ParseJsonIntField(text, "extra_mlp_width", 0);
+    return cfg;
+}
+
 // Native libtorch C++ implementation of Nexto's EARLPerceiver block (embed_dim=128, num_heads=4, ff=512).
+// Pre-norm residual structure:
+//   x = q_in + out_proj(SDPA(norm1(q_in), norm2(kv_in)))
+//   out = x + linear2(relu(linear1(norm3(x))))
+// When out_proj and linear2 are zero-initialized (with normal init on in_proj_weight and linear1),
+// the block is an exact mathematical identity at step 0 while preserving non-zero, symmetry-broken gradients.
 struct NextoEARLBlockImpl : torch::nn::Module {
     static constexpr int EMBED_DIM = 128;
     static constexpr int NUM_HEADS = 4;
@@ -38,12 +91,36 @@ struct NextoEARLBlockImpl : torch::nn::Module {
     NextoEARLBlockImpl() {
         in_proj_weight = register_parameter("attention_in_proj_weight", torch::empty({3 * EMBED_DIM, EMBED_DIM}));
         in_proj_bias = register_parameter("attention_in_proj_bias", torch::zeros({3 * EMBED_DIM}));
+        torch::nn::init::xavier_uniform_(in_proj_weight);
         out_proj = register_module("attention_out_proj", torch::nn::Linear(EMBED_DIM, EMBED_DIM));
         linear1 = register_module("linear1", torch::nn::Linear(EMBED_DIM, FF_DIM));
         linear2 = register_module("linear2", torch::nn::Linear(FF_DIM, EMBED_DIM));
         norm1 = register_module("norm1", torch::nn::LayerNorm(torch::nn::LayerNormOptions({EMBED_DIM})));
         norm2 = register_module("norm2", torch::nn::LayerNorm(torch::nn::LayerNormOptions({EMBED_DIM})));
         norm3 = register_module("norm3", torch::nn::LayerNorm(torch::nn::LayerNormOptions({EMBED_DIM})));
+    }
+
+    // Zero-init only output projections so block(q_in, kv_in, mask) == q_in exactly at step 0,
+    // while in_proj_weight and linear1 keep normal init so gradients flow cleanly on step 1.
+    void InitIdentity() {
+        torch::NoGradGuard ng;
+        torch::nn::init::xavier_uniform_(in_proj_weight);
+        in_proj_bias.zero_();
+        out_proj->weight.zero_();
+        out_proj->bias.zero_();
+        torch::nn::init::kaiming_uniform_(linear1->weight, std::sqrt(5.0));
+        {
+            double bound = 1.0 / std::sqrt((double)EMBED_DIM);
+            torch::nn::init::uniform_(linear1->bias, -bound, bound);
+        }
+        linear2->weight.zero_();
+        linear2->bias.zero_();
+        norm1->weight.fill_(1.0f);
+        norm1->bias.zero_();
+        norm2->weight.fill_(1.0f);
+        norm2->bias.zero_();
+        norm3->weight.fill_(1.0f);
+        norm3->bias.zero_();
     }
 
     // q_in: [B, 1, 128], kv_in: [B, S, 128], key_padding_mask: [B, S] (0.0 for valid, -1e9 for padded)
@@ -101,7 +178,9 @@ struct NextoEARLBlockImpl : torch::nn::Module {
 };
 TORCH_MODULE(NextoEARLBlock);
 
-// Native libtorch C++ implementation of the full Nexto policy network (444,032 params).
+// Native libtorch C++ implementation of the Nexto policy network (444,032 base params)
+// with optional grow-in-place extra EARL blocks (+198,528 params each) and/or
+// extra residual MLP head (LayerNorm(128)->Linear(128,W)->ReLU->Linear(W,128)).
 struct NextoNetImpl : torch::nn::Module {
     torch::nn::Linear q_lin0{nullptr}, q_lin2{nullptr};
     torch::nn::Linear kv_lin0{nullptr}, kv_lin2{nullptr};
@@ -110,9 +189,18 @@ struct NextoNetImpl : torch::nn::Module {
     torch::nn::Linear emb_convertor{nullptr};
     torch::Tensor actions_table; // [90, 8] buffer
 
-    int nEntities;
+    // Optional grow-in-place extensions (registered AFTER base modules to preserve tensor order 0..44)
+    std::vector<NextoEARLBlock> extra_blocks;
+    torch::nn::LayerNorm extra_mlp_norm{nullptr};
+    torch::nn::Linear extra_mlp_lin1{nullptr};
+    torch::nn::Linear extra_mlp_lin2{nullptr};
 
-    explicit NextoNetImpl(int nEntities_ = 37) : nEntities(nEntities_) {
+    int nEntities;
+    int extraBlocks;
+    int extraMlpWidth;
+
+    explicit NextoNetImpl(int nEntities_ = 37, int extraBlocks_ = 0, int extraMlpWidth_ = 0)
+        : nEntities(nEntities_), extraBlocks(std::max(0, extraBlocks_)), extraMlpWidth(std::max(0, extraMlpWidth_)) {
         q_lin0 = register_module("q_lin0", torch::nn::Linear(32, 128));
         q_lin2 = register_module("q_lin2", torch::nn::Linear(128, 128));
         kv_lin0 = register_module("kv_lin0", torch::nn::Linear(24, 128));
@@ -133,6 +221,49 @@ struct NextoNetImpl : torch::nn::Module {
             }
         }
         actions_table = register_buffer("actions_table", tbl);
+
+        extra_blocks.reserve(extraBlocks);
+        for (int i = 0; i < extraBlocks; ++i) {
+            auto blk = register_module("extra_block_" + std::to_string(i), NextoEARLBlock());
+            blk->InitIdentity();
+            extra_blocks.push_back(blk);
+        }
+
+        if (extraMlpWidth > 0) {
+            extra_mlp_norm = register_module("extra_mlp_norm", torch::nn::LayerNorm(torch::nn::LayerNormOptions({NextoEARLBlockImpl::EMBED_DIM})));
+            extra_mlp_lin1 = register_module("extra_mlp_lin1", torch::nn::Linear(NextoEARLBlockImpl::EMBED_DIM, extraMlpWidth));
+            extra_mlp_lin2 = register_module("extra_mlp_lin2", torch::nn::Linear(extraMlpWidth, NextoEARLBlockImpl::EMBED_DIM));
+            InitExtraMlpIdentity();
+        }
+    }
+
+    void InitExtraMlpIdentity() {
+        if (extraMlpWidth <= 0) return;
+        torch::NoGradGuard ng;
+        extra_mlp_norm->weight.fill_(1.0f);
+        extra_mlp_norm->bias.zero_();
+        torch::nn::init::kaiming_uniform_(extra_mlp_lin1->weight, std::sqrt(5.0));
+        {
+            double bound = 1.0 / std::sqrt((double)NextoEARLBlockImpl::EMBED_DIM);
+            torch::nn::init::uniform_(extra_mlp_lin1->bias, -bound, bound);
+        }
+        extra_mlp_lin2->weight.zero_();
+        extra_mlp_lin2->bias.zero_();
+    }
+
+    void InitExtraIdentity() {
+        for (auto& blk : extra_blocks) {
+            blk->InitIdentity();
+        }
+        InitExtraMlpIdentity();
+    }
+
+    int64_t CountParams() const {
+        int64_t total = 0;
+        for (const auto& p : this->parameters()) {
+            total += p.numel();
+        }
+        return total;
     }
 
     // flatObs: [B, 32 + nEntities*24 + nEntities] -> logits [B, 90]
@@ -148,15 +279,87 @@ struct NextoNetImpl : torch::nn::Module {
 
         auto x = block0->forward(q_emb, kv_emb, mask);
         x = block1->forward(x, kv_emb, mask);
+        for (auto& blk : extra_blocks) {
+            x = blk->forward(x, kv_emb, mask);
+        }
         x = torch::relu(x); // [B, 1, 128]
+        if (extraMlpWidth > 0) {
+            auto mlp = extra_mlp_lin2->forward(torch::relu(extra_mlp_lin1->forward(extra_mlp_norm->forward(x))));
+            x = x + mlp;
+        }
 
         auto player_emb = emb_convertor->forward(x).squeeze(1); // [B, 32]
         auto act_emb = torch::relu(out_net4->forward(torch::relu(out_net2->forward(torch::relu(out_net0->forward(actions_table)))))); // [90, 32]
         return torch::matmul(player_emb, act_emb.transpose(0, 1)); // [B, 90]
     }
 
+    // Copy weights from a smaller (or equal) NextoNet while keeping new blocks/width at exact identity init.
+    void CopyFromSmaller(const std::shared_ptr<NextoNetImpl>& src) {
+        torch::NoGradGuard ng;
+        auto copyLin = [](torch::nn::Linear& dst, const torch::nn::Linear& s) {
+            dst->weight.copy_(s->weight.to(dst->weight.device(), dst->weight.scalar_type()));
+            dst->bias.copy_(s->bias.to(dst->bias.device(), dst->bias.scalar_type()));
+        };
+        auto copyLn = [](torch::nn::LayerNorm& dst, const torch::nn::LayerNorm& s) {
+            dst->weight.copy_(s->weight.to(dst->weight.device(), dst->weight.scalar_type()));
+            dst->bias.copy_(s->bias.to(dst->bias.device(), dst->bias.scalar_type()));
+        };
+        auto copyBlock = [&](NextoEARLBlock& dst, const NextoEARLBlock& s) {
+            dst->in_proj_weight.copy_(s->in_proj_weight.to(dst->in_proj_weight.device(), dst->in_proj_weight.scalar_type()));
+            dst->in_proj_bias.copy_(s->in_proj_bias.to(dst->in_proj_bias.device(), dst->in_proj_bias.scalar_type()));
+            copyLin(dst->out_proj, s->out_proj);
+            copyLin(dst->linear1, s->linear1);
+            copyLin(dst->linear2, s->linear2);
+            copyLn(dst->norm1, s->norm1);
+            copyLn(dst->norm2, s->norm2);
+            copyLn(dst->norm3, s->norm3);
+        };
+
+        copyLin(q_lin0, src->q_lin0);
+        copyLin(q_lin2, src->q_lin2);
+        copyLin(kv_lin0, src->kv_lin0);
+        copyLin(kv_lin2, src->kv_lin2);
+        copyBlock(block0, src->block0);
+        copyBlock(block1, src->block1);
+        copyLin(out_net0, src->out_net0);
+        copyLin(out_net2, src->out_net2);
+        copyLin(out_net4, src->out_net4);
+        copyLin(emb_convertor, src->emb_convertor);
+        actions_table.copy_(src->actions_table.to(actions_table.device(), actions_table.scalar_type()));
+
+        int sharedExtra = std::min((int)src->extra_blocks.size(), (int)extra_blocks.size());
+        for (int i = 0; i < sharedExtra; ++i) {
+            copyBlock(extra_blocks[i], src->extra_blocks[i]);
+        }
+        for (int i = sharedExtra; i < (int)extra_blocks.size(); ++i) {
+            extra_blocks[i]->InitIdentity();
+        }
+
+        if (extraMlpWidth > 0) {
+            if (src->extraMlpWidth == extraMlpWidth) {
+                copyLn(extra_mlp_norm, src->extra_mlp_norm);
+                copyLin(extra_mlp_lin1, src->extra_mlp_lin1);
+                copyLin(extra_mlp_lin2, src->extra_mlp_lin2);
+            } else if (src->extraMlpWidth == 0) {
+                InitExtraMlpIdentity();
+            } else if (src->extraMlpWidth < extraMlpWidth) {
+                int sw = src->extraMlpWidth;
+                copyLn(extra_mlp_norm, src->extra_mlp_norm);
+                extra_mlp_lin1->weight.narrow(0, 0, sw).copy_(
+                    src->extra_mlp_lin1->weight.to(extra_mlp_lin1->weight.device(), extra_mlp_lin1->weight.scalar_type()));
+                extra_mlp_lin1->bias.narrow(0, 0, sw).copy_(
+                    src->extra_mlp_lin1->bias.to(extra_mlp_lin1->bias.device(), extra_mlp_lin1->bias.scalar_type()));
+                extra_mlp_lin2->weight.zero_();
+                extra_mlp_lin2->weight.narrow(1, 0, sw).copy_(
+                    src->extra_mlp_lin2->weight.to(extra_mlp_lin2->weight.device(), extra_mlp_lin2->weight.scalar_type()));
+                extra_mlp_lin2->bias.copy_(
+                    src->extra_mlp_lin2->bias.to(extra_mlp_lin2->bias.device(), extra_mlp_lin2->bias.scalar_type()));
+            }
+        }
+    }
+
     // Load exact pretrained weights from Rolv-Arild/Necto's TorchScript nexto-model.pt
-    // and verify numerical output parity (< 1e-4 max abs diff).
+    // (identity-initializing any extra blocks/MLP) and verify numerical output parity (< 1e-4 max abs diff).
     float LoadFromTorchScript(const std::filesystem::path& ptPath) {
         if (!std::filesystem::exists(ptPath)) {
             throw std::runtime_error("Nexto weights file not found: " + ptPath.string());
@@ -218,6 +421,8 @@ struct NextoNetImpl : torch::nn::Module {
         copyParam(emb_convertor->weight, "net.output.emb_convertor.weight");
         copyParam(emb_convertor->bias, "net.output.emb_convertor.bias");
 
+        InitExtraIdentity();
+
         // Self-check parity on CPU with random inputs
         torch::NoGradGuard ng;
         auto origDevice = q_lin0->weight.device();
@@ -242,19 +447,21 @@ struct NextoNetImpl : torch::nn::Module {
 TORCH_MODULE(NextoNet);
 
 // GigaLearnCPP Model subclass wrapping NextoNet for native PPO fine-tuning,
-// checkpointing, and PolicyVersionManager self-play cloning.
+// grow-in-place checkpoint loading, and PolicyVersionManager self-play cloning.
 class NextoPolicyModel : public GGL::Model {
 public:
     NextoNet net{nullptr};
     int nEntities;
+    NextoArchConfig arch;
 
-    NextoPolicyModel(const char* name, GGL::ModelConfig cfg, torch::Device dev, int nEntities_ = 37)
-        : nEntities(nEntities_) {
+    NextoPolicyModel(const char* name, GGL::ModelConfig cfg, torch::Device dev,
+                     int nEntities_ = 37, int extraBlocks_ = 0, int extraMlpWidth_ = 0)
+        : nEntities(nEntities_), arch{nEntities_, std::max(0, extraBlocks_), std::max(0, extraMlpWidth_)} {
         this->modelName = name;
         this->config = cfg;
         this->device = dev;
 
-        net = register_module("net", NextoNet(nEntities));
+        net = register_module("net", NextoNet(arch.nEntities, arch.extraBlocks, arch.extraMlpWidth));
         net->to(device);
         this->optim = GGL::MakeOptimizer(config.optimType, this->parameters(), 0.0f);
     }
@@ -294,7 +501,7 @@ public:
     }
 
     GGL::Model* MakeEmptyClone() override {
-        return new NextoPolicyModel(modelName, config, device, nEntities);
+        return new NextoPolicyModel(modelName, config, device, arch.nEntities, arch.extraBlocks, arch.extraMlpWidth);
     }
 
     torch::Tensor CopyParams() const override {
@@ -307,17 +514,20 @@ public:
             std::ofstream streamOut(path, std::ios::binary);
             torch::save(net, streamOut);
         }
-        // Write metadata so RLBot v5 inference auto-detects Nexto architecture
+        // Write metadata so RLBot v5 inference and C++ eval/opponents auto-detect Nexto architecture
         {
             std::ofstream meta(folder / "NEXTO_META.json");
             meta << "{\n"
                  << "  \"arch\": \"nexto_earl\",\n"
                  << "  \"obs_mode\": \"nexto\",\n"
-                 << "  \"n_entities\": " << nEntities << ",\n"
-                 << "  \"obs_size\": " << (NextoObsBuilder::Q_DIM + nEntities * NextoObsBuilder::KV_DIM + nEntities) << ",\n"
+                 << "  \"n_entities\": " << arch.nEntities << ",\n"
+                 << "  \"obs_size\": " << (NextoObsBuilder::Q_DIM + arch.nEntities * NextoObsBuilder::KV_DIM + arch.nEntities) << ",\n"
                  << "  \"num_actions\": 90,\n"
                  << "  \"action_masking\": false,\n"
-                 << "  \"tick_skip\": 8\n"
+                 << "  \"tick_skip\": 8,\n"
+                 << "  \"extra_blocks\": " << arch.extraBlocks << ",\n"
+                 << "  \"extra_mlp_width\": " << arch.extraMlpWidth << ",\n"
+                 << "  \"num_params\": " << net->CountParams() << "\n"
                  << "}\n";
         }
         if (saveOptim && optim) {
@@ -335,6 +545,55 @@ public:
             }
             throw std::runtime_error("NextoPolicyModel checkpoint not found: " + path.string());
         }
+
+        NextoArchConfig ckptArch = ReadNextoMeta(folder, NextoArchConfig{arch.nEntities, 0, 0});
+
+        if (ckptArch != arch) {
+            if (!loadOptim) {
+                // Inference-only load (frozen opponent, past self-play version, eval):
+                // adapt architecture to match checkpoint on disk so original-size opponents
+                // run at full original speed with zero overhead.
+                arch = ckptArch;
+                nEntities = arch.nEntities;
+                net = replace_module("net", NextoNet(arch.nEntities, arch.extraBlocks, arch.extraMlpWidth));
+                net->to(device);
+                std::ifstream streamIn(path, std::ios::binary);
+                streamIn >> std::noskipws;
+                torch::load(net, streamIn, device);
+                return;
+            }
+
+            // Live learner resume from a smaller checkpoint: grow in place with identity init
+            // and keep a fresh policy optimizer.
+            if (ckptArch.nEntities != arch.nEntities ||
+                ckptArch.extraBlocks > arch.extraBlocks ||
+                ckptArch.extraMlpWidth > arch.extraMlpWidth) {
+                throw std::runtime_error(
+                    "Incompatible Nexto checkpoint arch for grow-on-load: ckpt(nEnt=" +
+                    std::to_string(ckptArch.nEntities) + ", extraBlocks=" + std::to_string(ckptArch.extraBlocks) +
+                    ", extraMlpWidth=" + std::to_string(ckptArch.extraMlpWidth) + ") -> target(nEnt=" +
+                    std::to_string(arch.nEntities) + ", extraBlocks=" + std::to_string(arch.extraBlocks) +
+                    ", extraMlpWidth=" + std::to_string(arch.extraMlpWidth) + ")");
+            }
+
+            NextoNet srcNet(ckptArch.nEntities, ckptArch.extraBlocks, ckptArch.extraMlpWidth);
+            srcNet->to(device);
+            {
+                std::ifstream streamIn(path, std::ios::binary);
+                streamIn >> std::noskipws;
+                torch::load(srcNet, streamIn, device);
+            }
+            int64_t oldParams = srcNet->CountParams();
+            net->CopyFromSmaller(srcNet.ptr());
+            int64_t newParams = net->CountParams();
+            std::cout << "[NextoGrow] Grew policy in place on load from " << folder.string()
+                      << " | extra_blocks " << ckptArch.extraBlocks << "->" << arch.extraBlocks
+                      << " | extra_mlp_width " << ckptArch.extraMlpWidth << "->" << arch.extraMlpWidth
+                      << " | params " << oldParams << "->" << newParams
+                      << " (fresh policy optimizer)\n";
+            return;
+        }
+
         {
             std::ifstream streamIn(path, std::ios::binary);
             streamIn >> std::noskipws;

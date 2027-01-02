@@ -139,6 +139,8 @@ struct KitConfig {
     std::string nexto_weights_path = "models/nexto/nexto-model.pt";
     int64_t critic_warmup_steps = 100000000;
     float critic_warmup_lr = 3e-4f;
+    int nexto_extra_blocks = 0;
+    int nexto_extra_mlp_width = 0;
 
     CurriculumConfig curriculum;
     RewardScheduleConfig reward_schedule;
@@ -323,6 +325,8 @@ struct KitConfig {
                     else if (key == "frozen_nexto_opponent_chance") frozen_nexto_opponent_chance = std::stof(val);
                     else if (key == "freestyle_ramp_steps") freestyle_ramp_steps = std::stoll(val);
                     else if (key == "freestyle_start_scale") freestyle_start_scale = std::stof(val);
+                    else if (key == "extra_blocks") nexto_extra_blocks = std::stoi(val);
+                    else if (key == "extra_mlp_width") nexto_extra_mlp_width = std::stoi(val);
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {
                         if (key == "enabled") curriculum.enabled = ParseBool(val);

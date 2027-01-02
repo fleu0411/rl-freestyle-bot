@@ -399,9 +399,11 @@ class _NextoEARLBlock(nn.Module):
 class NextoPolicyPyTorch(nn.Module):
     """Pure PyTorch 2.x reconstruction of NextoPolicyModel from C++ POLICY.lt (no torch.jit.load needed)."""
 
-    def __init__(self, n_entities: int = 37) -> None:
+    def __init__(self, n_entities: int = 37, extra_blocks: int = 0, extra_mlp_width: int = 0) -> None:
         super().__init__()
         self.n_entities = n_entities
+        self.extra_blocks_count = max(0, int(extra_blocks))
+        self.extra_mlp_width = max(0, int(extra_mlp_width))
         self.register_buffer("actions_table", torch.zeros(90, 8))
         self.q_lin0 = nn.Linear(32, 128)
         self.q_lin2 = nn.Linear(128, 128)
@@ -413,10 +415,20 @@ class NextoPolicyPyTorch(nn.Module):
         self.out_net2 = nn.Linear(32, 32)
         self.out_net4 = nn.Linear(32, 32)
         self.emb_convertor = nn.Linear(128, 32)
+        self.extra_blocks = nn.ModuleList([_NextoEARLBlock() for _ in range(self.extra_blocks_count)])
+        if self.extra_mlp_width > 0:
+            self.extra_mlp_norm: Optional[nn.LayerNorm] = nn.LayerNorm(128)
+            self.extra_mlp_lin1: Optional[nn.Linear] = nn.Linear(128, self.extra_mlp_width)
+            self.extra_mlp_lin2: Optional[nn.Linear] = nn.Linear(self.extra_mlp_width, 128)
+        else:
+            self.extra_mlp_norm = None
+            self.extra_mlp_lin1 = None
+            self.extra_mlp_lin2 = None
 
     def load_from_lt_tensors(self, tensors: List[np.ndarray]) -> None:
-        if len(tensors) != 45:
-            raise ValueError(f"Expected 45 tensors in Nexto POLICY.lt, got {len(tensors)}")
+        expected = 45 + self.extra_blocks_count * 14 + (6 if self.extra_mlp_width > 0 else 0)
+        if len(tensors) != expected:
+            raise ValueError(f"Expected {expected} tensors in Nexto POLICY.lt, got {len(tensors)}")
         idx = 0
 
         def take(shape: Tuple[int, ...]) -> torch.Tensor:
@@ -460,6 +472,31 @@ class NextoPolicyPyTorch(nn.Module):
         self.emb_convertor.weight.data.copy_(take((32, 128)))
         self.emb_convertor.bias.data.copy_(take((32,)))
 
+        for blk in self.extra_blocks:
+            blk.in_proj_weight.data.copy_(take((384, 128)))
+            blk.in_proj_bias.data.copy_(take((384,)))
+            blk.out_proj.weight.data.copy_(take((128, 128)))
+            blk.out_proj.bias.data.copy_(take((128,)))
+            blk.linear1.weight.data.copy_(take((512, 128)))
+            blk.linear1.bias.data.copy_(take((512,)))
+            blk.linear2.weight.data.copy_(take((128, 512)))
+            blk.linear2.bias.data.copy_(take((128,)))
+            blk.norm1.weight.data.copy_(take((128,)))
+            blk.norm1.bias.data.copy_(take((128,)))
+            blk.norm2.weight.data.copy_(take((128,)))
+            blk.norm2.bias.data.copy_(take((128,)))
+            blk.norm3.weight.data.copy_(take((128,)))
+            blk.norm3.bias.data.copy_(take((128,)))
+
+        if self.extra_mlp_width > 0:
+            assert self.extra_mlp_norm is not None and self.extra_mlp_lin1 is not None and self.extra_mlp_lin2 is not None
+            self.extra_mlp_norm.weight.data.copy_(take((128,)))
+            self.extra_mlp_norm.bias.data.copy_(take((128,)))
+            self.extra_mlp_lin1.weight.data.copy_(take((self.extra_mlp_width, 128)))
+            self.extra_mlp_lin1.bias.data.copy_(take((self.extra_mlp_width,)))
+            self.extra_mlp_lin2.weight.data.copy_(take((128, self.extra_mlp_width)))
+            self.extra_mlp_lin2.bias.data.copy_(take((128,)))
+
     def forward(self, flat_obs: torch.Tensor) -> torch.Tensor:
         B = flat_obs.shape[0]
         q = flat_obs[:, :32].unsqueeze(1)
@@ -471,7 +508,12 @@ class NextoPolicyPyTorch(nn.Module):
 
         x = self.block0(q_emb, kv_emb, mask)
         x = self.block1(x, kv_emb, mask)
+        for blk in self.extra_blocks:
+            x = blk(x, kv_emb, mask)
         x = torch.relu(x)
+        if self.extra_mlp_width > 0:
+            assert self.extra_mlp_norm is not None and self.extra_mlp_lin1 is not None and self.extra_mlp_lin2 is not None
+            x = x + self.extra_mlp_lin2(torch.relu(self.extra_mlp_lin1(self.extra_mlp_norm(x))))
 
         player_emb = self.emb_convertor(x).squeeze(1)
         act_emb = torch.relu(self.out_net4(torch.relu(self.out_net2(torch.relu(self.out_net0(self.actions_table))))))
@@ -515,7 +557,13 @@ class GigaLearnPolicyRunner:
             self.lim_players = max(1, self.n_entities - 1 - len(common_values.BOOST_LOCATIONS))
             self.n_actions = int(meta.get("num_actions", 90))
             self.obs_dim = int(meta.get("obs_size", 32 + self.n_entities * 24 + self.n_entities))
-            nexto_mod = NextoPolicyPyTorch(n_entities=self.n_entities)
+            extra_blocks = int(meta.get("extra_blocks", 0))
+            extra_mlp_width = int(meta.get("extra_mlp_width", 0))
+            nexto_mod = NextoPolicyPyTorch(
+                n_entities=self.n_entities,
+                extra_blocks=extra_blocks,
+                extra_mlp_width=extra_mlp_width,
+            )
             nexto_mod.load_from_lt_tensors(pol_tensors)
             self.policy = nexto_mod.to(device).eval()
         else:

@@ -81,6 +81,103 @@ int main(int argc, char* argv[]) {
                   << " | NEXTO_META.json exists = " << std::filesystem::exists(tmpDir / "NEXTO_META.json") << "\n";
     }
 
+    if (!isCkptDir) {
+        std::cout << "=== 2b. Grow-In-Place Parity, Save/Load, Opponent Adapt & Grad Flow ===\n";
+        auto testGrowConfig = [&](int eb, int mlpW) -> bool {
+            NextoPolicyModel grown("policy", mcfg, torch::kCPU, 37, eb, mlpW);
+            float tsDiff = grown.net->LoadFromTorchScript(weightsPath);
+
+            // Check many random obs (batch 256)
+            torch::manual_seed(42 + eb * 10 + mlpW);
+            auto xRand = torch::randn({256, 957});
+            // Realistic key padding mask (last 37 floats: 0 or -1e9)
+            auto maskRand = torch::zeros({256, 37});
+            maskRand.narrow(1, 35, 2).fill_(-1e9f);
+            xRand.narrow(1, 957 - 37, 37).copy_(maskRand);
+
+            float randDiff = 0.0f;
+            float probDiff = 0.0f;
+            {
+                torch::NoGradGuard ng;
+                auto origLogits = model.Forward(xRand, false);
+                auto grownLogits = grown.Forward(xRand, false);
+                randDiff = (origLogits - grownLogits).abs().max().item<float>();
+                probDiff = (torch::softmax(origLogits, -1) - torch::softmax(grownLogits, -1)).abs().max().item<float>();
+            }
+
+            // Test grow-on-load from original POLICY.lt checkpoint (loadOptim=true)
+            NextoPolicyModel grownOnLoad("policy", mcfg, torch::kCPU, 37, eb, mlpW);
+            grownOnLoad.Load(tmpDir, false, true);
+            float growLoadDiff = 0.0f;
+            {
+                torch::NoGradGuard ng;
+                growLoadDiff = (model.Forward(xRand, false) - grownOnLoad.Forward(xRand, false)).abs().max().item<float>();
+            }
+
+            // Test grown Save/Load roundtrip (both exact load and auto-adapt load into base model)
+            std::filesystem::path grownDir = "/tmp/nexto_grown_test_" + std::to_string(eb) + "_" + std::to_string(mlpW);
+            std::filesystem::create_directories(grownDir);
+            grown.Save(grownDir, false);
+            NextoPolicyModel reloadedAuto("policy", mcfg, torch::kCPU, 37, 0, 0);
+            reloadedAuto.Load(grownDir, false, false);
+            float reloadDiff = 0.0f;
+            {
+                torch::NoGradGuard ng;
+                reloadDiff = (grown.Forward(xRand, false) - reloadedAuto.Forward(xRand, false)).abs().max().item<float>();
+            }
+
+            // Test frozen-opponent auto-adapt: grown model loading original checkpoint with loadOptim=false
+            NextoPolicyModel frozenOpp("policy", mcfg, torch::kCPU, 37, eb, mlpW);
+            frozenOpp.Load(tmpDir, false, false);
+            float frozenDiff = 0.0f;
+            {
+                torch::NoGradGuard ng;
+                frozenDiff = (model.Forward(xRand, false) - frozenOpp.Forward(xRand, false)).abs().max().item<float>();
+            }
+            if (frozenOpp.arch.extraBlocks != 0 || frozenOpp.arch.extraMlpWidth != 0) {
+                std::cerr << "FAIL: Frozen opponent did not adapt back to original size!\n";
+                return false;
+            }
+
+            // Test gradient flow into new output projections on step 1
+            grown.zero_grad();
+            auto outGradTest = grown.Forward(xRand.narrow(0, 0, 16), false);
+            auto loss = outGradTest.pow(2).mean();
+            loss.backward();
+            float extraOutGradNorm = 0.0f;
+            if (eb > 0) {
+                extraOutGradNorm = grown.net->extra_blocks[0]->out_proj->weight.grad().abs().max().item<float>()
+                                 + grown.net->extra_blocks[0]->linear2->weight.grad().abs().max().item<float>();
+            }
+            float mlpGradNorm = 0.0f;
+            if (mlpW > 0) {
+                mlpGradNorm = grown.net->extra_mlp_lin2->weight.grad().abs().max().item<float>();
+            }
+
+            std::cout << "  [extra_blocks=" << eb << ", extra_mlp_width=" << mlpW
+                      << ", params=" << grown.net->CountParams() << "] "
+                      << "tsDiff=" << tsDiff << " randLogitDiff=" << randDiff
+                      << " randProbDiff=" << probDiff << " growLoadDiff=" << growLoadDiff
+                      << " reloadDiff=" << reloadDiff << " frozenDiff=" << frozenDiff
+                      << " extraGradMax=" << extraOutGradNorm << " mlpGradMax=" << mlpGradNorm << "\n";
+
+            if (randDiff > 1e-5f || growLoadDiff > 1e-5f || reloadDiff > 1e-6f || frozenDiff > 1e-6f) {
+                std::cerr << "FAIL: Grow-in-place parity exceeded threshold!\n";
+                return false;
+            }
+            if ((eb > 0 && extraOutGradNorm <= 0.0f) || (mlpW > 0 && mlpGradNorm <= 0.0f)) {
+                std::cerr << "FAIL: Zero gradients into grown output projections!\n";
+                return false;
+            }
+            return true;
+        };
+
+        if (!testGrowConfig(2, 0) || !testGrowConfig(2, 512)) {
+            return 1;
+        }
+        std::cout << "PASS: All grow-in-place parity, save/load, opponent-adapt, and gradient-flow checks passed!\n";
+    }
+
     std::cout << "=== 3. Plain Flip != Dash Check ===\n";
     {
         MovementRewards mr(8.0f / 120.0f);
