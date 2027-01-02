@@ -34,10 +34,10 @@ ppo:
   ppo_epochs: 2
   ppo_ent_coef: 0.002
   ppo_clip_range: 0.10
-  target_kl: 0.015
+  target_kl: 0.01
   gae_gamma: 0.992
   gae_lambda: 0.95
-  policy_lr: 0.000015
+  policy_lr: 0.000005
   critic_lr: 0.00015
   critic_layer_sizes: [512, 512, 512]
   shared_head_layer_sizes: []
@@ -48,7 +48,7 @@ ppo:
   n_checkpoints_to_keep: 10
   random_seed: 42
   train_against_old_versions: true
-  train_against_old_chance: 0.20
+  train_against_old_chance: 0.15
   ts_per_version: 50000000
 
 curriculum:

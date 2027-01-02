@@ -238,7 +238,7 @@ class Cache:
         in_warmup = steps < CRITIC_WARMUP_STEPS
         warmup_pct = min(100.0, round(100.0 * steps / CRITIC_WARMUP_STEPS, 1))
         phase = "Phase 1: Critic Warmup (Policy Frozen)" if in_warmup else "Phase 2: Conservative Fine-Tuning"
-        policy_lr = 0.0 if in_warmup else 1.5e-5
+        policy_lr = 0.0 if in_warmup else 5e-6
         critic_lr = 3.0e-4 if in_warmup else 1.5e-4
 
         latest_eval = evals[-1] if evals else None
@@ -283,9 +283,9 @@ class Cache:
                 "policy_lr": policy_lr,
                 "critic_lr": critic_lr,
                 "clip_range": 0.10,
-                "target_kl": 0.015,
+                "target_kl": 0.01,
                 "reward_mode": "Nexto (NectoRewardFunction port)",
-                "opponent_mix": "25% frozen Nexto / 20% past versions / 55% latest self",
+                "opponent_mix": "50% frozen Nexto / 15% past versions / 35% latest self",
                 "log_metrics": {
                     "avg_step_reward": log_m["avg_step_reward"],
                     "policy_entropy": log_m["policy_entropy"],

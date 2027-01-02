@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
-# Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (20 x 60s matches, matching earlier Nexto evals).
-# Runs once on the first saved checkpoint (baseline parity check) and then at every 100M boundary.
+# Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (200 x 180s [3-minute] matches).
+# Runs once on the first checkpoint at/after the 350M reset (baseline check) and then at every 50M boundary.
 set -u
 cd /root/rl-freestyle-bot-nexto
+export LD_LIBRARY_PATH="/opt/conda/lib/python3.11/site-packages/torch/lib:/opt/conda/lib:${LD_LIBRARY_PATH:-}"
 CKPT=/root/rl-freestyle-bot/checkpoints_fleubot_nexto
 BASE=/root/rl-freestyle-bot-nexto/models/nexto/nexto-model.pt
 LOG=/root/rl-freestyle-bot/fleubot_nexto_evals.log
 JSONL=/root/rl-freestyle-bot/data_fleubot_nexto/nexto_evals.jsonl
-STEP=100000000
-MATCHES=20
-MATCH_SECS=60
+STEP=50000000
+MATCHES=200
+MATCH_SECS=180
+RESET_MIN_STEPS=350400512
 mkdir -p /root/rl-freestyle-bot/data_fleubot_nexto
 
 LAST_BOUNDARY=-1
@@ -17,11 +19,16 @@ if [ -s "$JSONL" ]; then
   LAST_BOUNDARY=$(python3 -c '
 import json
 lines = [l for l in open("/root/rl-freestyle-bot/data_fleubot_nexto/nexto_evals.jsonl") if l.strip()]
-if not lines: print(-1)
+if not lines:
+    print(-1)
 else:
     r = json.loads(lines[-1])
     s = int(r.get("steps", 0))
-    print((s // 100000000) * 100000000)
+    secs = int(r.get("seconds_per_game", 0))
+    if s >= 350400512 and secs == 180:
+        print((s // 50000000) * 50000000)
+    else:
+        print(-1)
 ' 2>/dev/null || echo -1)
 fi
 
@@ -50,7 +57,6 @@ wins = int(out["cand_wins"])
 losses = int(out["base_wins"])
 draws = int(out["ties"])
 n = wins + losses + draws
-# Win rate counting draws as 0.5 or strict win rate; report both + Wilson 95% CI on decisive/all games
 win_rate = (wins / n) if n > 0 else 0.0
 decisive = wins + losses
 decisive_wr = (wins / decisive) if decisive > 0 else 0.5
@@ -71,7 +77,8 @@ line = (
     f"touches_us_pm={out['cand_touches_per_min']:.2f} touches_nexto_pm={out['base_touches_per_min']:.2f}"
 )
 with open(log_p, "a") as f:
-    f.write(line + "\n")
+    f.write(line + "
+")
 rec = {
     "time": t,
     "steps": ckpt,
@@ -94,7 +101,8 @@ rec = {
     "flips_us_per_min": round(float(out["cand_flips_per_min"]), 2),
 }
 with open(jsonl_p, "a") as f:
-    f.write(json.dumps(rec) + "\n")
+    f.write(json.dumps(rec) + "
+")
 print(line, flush=True)
 PY
       else
