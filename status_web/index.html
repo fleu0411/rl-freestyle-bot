@@ -87,7 +87,7 @@ th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
         <div>
           <div class="label">Win % vs Original Nexto Over Training Steps</div>
-          <div class="meta" id="evalSchedMeta">2000 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)</div>
+          <div class="meta" id="evalSchedMeta">2000 × 180s head-to-head matches vs frozen original Nexto, golden-goal overtime, every 50M steps (with 95% Wilson range)</div>
         </div>
         <span class="pill" id="bestEvalPill">Waiting for first eval</span>
       </div>
@@ -96,6 +96,7 @@ th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
       <div style="overflow-x:auto" id="rollbackWrap"></div>
       <div class="chart-box" id="winChart" style="margin-top:10px"></div>
       <div style="overflow-x:auto" id="evalTableWrap"></div>
+      <div style="overflow-x:auto;margin-top:10px" id="overtimeWrap"></div>
       <div style="overflow-x:auto;margin-top:10px" id="goalBreakdownWrap"></div>
     </div>
 
@@ -156,6 +157,38 @@ function fmtSci(v){
   return Number(v).toExponential(2);
 }
 
+
+function renderOvertime(evals, cal, guard){
+  const box=document.getElementById('overtimeWrap');
+  if(!box) return;
+  const rows=[];
+  const pct=x=>(100*Number(x||0)).toFixed(1)+'%';
+  if(cal){
+    if(cal.control) rows.push(['Original Nexto vs itself (control)',cal.control]);
+    if(cal.best) rows.push(['Confirmed best '+fmtSteps(cal.best.steps)+' (OT calibration)',cal.best]);
+  }
+  const ot=(evals||[]).filter(e=>e.overtime && e.overtime.enabled);
+  for(const e of [...ot].reverse().slice(0,8)){
+    rows.push([fmtSteps(e.steps)+(e.one_off?' *':''),e]);
+  }
+  if(!rows.length){
+    box.innerHTML='<div class="meta">Overtime results appear after the first overtime eval.</div>';
+    return;
+  }
+  let html='<div class="label">Overtime · golden goal after 180s, max 5 min</div>';
+  html+='<table><tr><th>Eval</th><th>Final W–L–D</th><th>Win %</th><th>Decisive win %</th><th>OT games</th><th>OT wins Fleu Bot</th><th>OT wins Nexto</th><th>Avg OT</th><th>Capped draws</th><th>Score at end of regulation (tied games)</th></tr>';
+  for(const [name,e] of rows){
+    const o=e.overtime;
+    const dist=Object.entries(o.regulation_draw_scores||{}).sort((a,b)=>parseInt(a[0])-parseInt(b[0])).map(([k,v])=>k.replace(/[^0-9-]/g,'')+': '+Number(v)).join(', ');
+    html+='<tr><td>'+name+'</td><td>'+e.wins+'–'+e.losses+'–'+e.draws+'</td><td>'+pct(e.win_rate)+'</td><td>'+pct(e.decisive_win_rate)+'</td><td>'+o.games+' / '+e.games+'</td><td>'+o.wins_us+'</td><td>'+o.wins_nexto+'</td><td>'+Number(o.avg_seconds||0).toFixed(1)+'s</td><td>'+o.capped_draws+'</td><td>'+(dist||'—')+'</td></tr>';
+  }
+  html+='</table>';
+  if(guard && guard.overtime){
+    const ref=Math.max(Number(guard.baseline_win_rate||0),Number(guard.confirmed_best_win_rate||0));
+    html+='<div class="meta">Overtime guard reference '+pct(ref)+' · two evals in a row below '+pct(ref-0.04)+', or two in a row below '+pct(ref-0.02)+' (sustained decline), trigger a rollback.</div>';
+  }
+  box.innerHTML=html;
+}
 
 function renderGoalBreakdown(evals){
   const box = document.getElementById('goalBreakdownWrap');
@@ -257,12 +290,13 @@ function renderWinChart(evals){
       <td>${e.games ?? "—"}</td>
       <td>${e.wins}–${e.losses}–${e.draws}</td>
       <td><strong>${(e.win_rate*100).toFixed(1)}%</strong></td>
+      <td>${e.overtime ? (e.overtime.wins_us+'–'+e.overtime.wins_nexto+'–'+e.overtime.capped_draws) : '—'}</td>
       <td>${(e.ci95_low*100).toFixed(0)}%–${(e.ci95_high*100).toFixed(0)}%</td>
       <td class="${gdCls}">${gd>=0?'+':''}${gd} (${e.goals_us}–${e.goals_nexto})</td>
     </tr>`;
   }).join('');
   document.getElementById('evalTableWrap').innerHTML = `<table>
-    <thead><tr><th>Steps</th><th>Games</th><th>W–L–D</th><th>Win %</th><th>95% Range</th><th>Goal Diff (GF–GA)</th></tr></thead>
+    <thead><tr><th>Steps</th><th>Games</th><th>W–L–D</th><th>Win %</th><th>OT W–L–D</th><th>95% Range</th><th>Goal Diff (GF–GA)</th></tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
 }
@@ -303,6 +337,7 @@ async function refresh(){
 
     renderWinChart(f.nexto_evals);
     renderGoalBreakdown(f.nexto_evals);
+    renderOvertime(f.nexto_evals, f.overtime_calibration, f.eval_guard);
     if(f.eval_schedule) document.getElementById('evalSchedMeta').textContent=f.eval_schedule;
     {
       const es=f.eval_status || {};

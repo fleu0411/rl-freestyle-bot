@@ -21,6 +21,7 @@
 #include <random>
 #include <thread>
 #include <unordered_map>
+#include <map>
 #include <torch/cuda.h>
 
 
@@ -312,6 +313,19 @@ struct EvalMatch {
     int candDashes = 0, totalSteps = 0;
     GoalTracker tracker;
     SideBreak candBreak, baseBreak;
+    int regCand = 0, regBase = 0;
+    bool overtime = false, overtimeCap = false, finished = false;
+    int otSteps = 0;
+
+    void ResetToKickoff() {
+        kickoffSetter.ResetArena(arena);
+        curState = GameState(arena);
+        mr.Reset(curState);
+        tracker.ResetKickoff(curState);
+        prevBlue = {};
+        prevOrange = {};
+        prevCandFlip = prevBaseFlip = false;
+    }
 
     explicit EvalMatch(int i) : index(i), candIsBlue(i % 2 == 0) {
         arena = Arena::Create(GameMode::SOCCAR);
@@ -340,6 +354,8 @@ int RunEvaluation(int argc, char* argv[]) {
     int batchSize = 200;
     std::string deviceName = "cpu";
     std::string progressPath;
+    std::string gamesFile;
+    int overtimeSeconds = 300;  // golden-goal overtime cap; 0 disables overtime
     bool hasSeed = false;
     uint64_t seed = 0;
 
@@ -368,6 +384,8 @@ int RunEvaluation(int argc, char* argv[]) {
         else if (a == "--threads") numThreads = std::stoi(nextVal());
         else if (a == "--batch-size") batchSize = std::stoi(nextVal());
         else if (a == "--progress-file") progressPath = nextVal();
+        else if (a == "--games-file") gamesFile = nextVal();
+        else if (a == "--overtime-seconds") overtimeSeconds = std::stoi(nextVal());
         else if (a == "--seed") { seed = std::stoull(nextVal()); hasSeed = true; }
         else { PrintUsage(argv[0]); return 1; }
     }
@@ -462,6 +480,8 @@ int RunEvaluation(int argc, char* argv[]) {
     RocketSim::Init(meshesPath);
     const int tickSkip = 8;
     const int stepsPerMatch = (matchSeconds * 120) / tickSkip;
+    if (overtimeSeconds < 0) throw std::runtime_error("--overtime-seconds must be >= 0");
+    const int overtimeSteps = (overtimeSeconds * 120) / tickSkip;
     if (stepsPerMatch <= 0) throw std::runtime_error("Match duration is too short");
 
     int candGoals = 0, baseGoals = 0;
@@ -478,6 +498,10 @@ int RunEvaluation(int argc, char* argv[]) {
     const auto started = std::chrono::steady_clock::now();
     auto lastReport = started;
     int completedMatches = 0;
+    int otGames = 0, otWins = 0, otLosses = 0, otCapped = 0;
+    long long otTotalSteps = 0;
+    std::map<int, int> regDrawDist;
+    std::ostringstream perGame;
     double doneSimSeconds = 0;
 
     const int obsSize = NextoObsBuilder(2).totalObsSize;
@@ -496,7 +520,7 @@ int RunEvaluation(int argc, char* argv[]) {
             gu += g->candGoals;
             gb += g->baseGoals;
         }
-        double fraction = (double)simulated / ((double)numMatches * stepsPerMatch);
+        double fraction = std::min(1.0, (double)simulated / ((double)numMatches * stepsPerMatch));
         double eta = fraction > 0 ? elapsed * (1.0 - fraction) / fraction : 0;
         std::ostringstream line;
         line << std::fixed << std::setprecision(3)
@@ -531,17 +555,43 @@ int RunEvaluation(int argc, char* argv[]) {
         for (int i = 0; i < n; ++i) matches.push_back(std::make_unique<EvalMatch>(batchStart + i));
         candObs.resize((size_t)n * obsSize);
         baseObs.resize((size_t)n * obsSize);
+        // Only active matches are simulated; finished matches drop out during overtime.
+        std::vector<int> active(n);
+        for (int i = 0; i < n; ++i) active[i] = i;
+        int activeN = n;
         std::vector<int> candActs(n), baseActs(n);
 
         auto probabilities = [&](NextoPolicyModel& model, std::vector<float>& obs, torch::Device dev) {
-            auto input = torch::from_blob(obs.data(), {n, obsSize}, torch::kFloat32).to(dev);
+            auto input = torch::from_blob(obs.data(), {activeN, obsSize}, torch::kFloat32).to(dev);
             auto logits = model.net->forward(input).to(torch::kFloat32) / 0.6f;
             return torch::softmax(logits, -1);
         };
 
-        for (int step = 0; step < stepsPerMatch; ++step) {
-            workers.Run(n, [&](int i) {
-                auto& g = *matches[i];
+        for (int step = 0; step < stepsPerMatch + overtimeSteps; ++step) {
+            if (step >= stepsPerMatch) {
+                if (step == stepsPerMatch) {
+                    for (auto& gp : matches) {
+                        auto& g = *gp;
+                        g.regCand = g.candGoals;
+                        g.regBase = g.baseGoals;
+                        if (overtimeSteps > 0 && g.candGoals == g.baseGoals) {
+                            g.overtime = true;
+                            g.ResetToKickoff();
+                        } else {
+                            g.finished = true;
+                        }
+                    }
+                }
+                active.clear();
+                for (int i = 0; i < n; ++i) if (!matches[i]->finished) active.push_back(i);
+                activeN = (int)active.size();
+                if (step == stepsPerMatch)
+                    std::cerr << "EVAL_OVERTIME: tied games=" << activeN << " cap_seconds=" << overtimeSeconds << std::endl;
+                if (activeN == 0) break;
+            }
+            const int batchN = activeN;
+            workers.Run(batchN, [&](int j) {
+                auto& g = *matches[active[j]];
                 int blueIdx = (g.curState.players[0].team == Team::BLUE) ? 0 : 1;
                 int orangeIdx = 1 - blueIdx;
                 int candIdx = g.candIsBlue ? blueIdx : orangeIdx;
@@ -550,8 +600,8 @@ int RunEvaluation(int argc, char* argv[]) {
                 g.curState.players[orangeIdx].prevAction = g.prevOrange;
                 auto oc = g.obsBuilder.BuildObs(g.curState.players[candIdx], g.curState);
                 auto ob = g.obsBuilder.BuildObs(g.curState.players[baseIdx], g.curState);
-                std::copy(oc.begin(), oc.end(), candObs.begin() + (size_t)i * obsSize);
-                std::copy(ob.begin(), ob.end(), baseObs.begin() + (size_t)i * obsSize);
+                std::copy(oc.begin(), oc.end(), candObs.begin() + (size_t)j * obsSize);
+                std::copy(ob.begin(), ob.end(), baseObs.begin() + (size_t)j * obsSize);
             });
 
             auto infer = [&](torch::Device dev) {
@@ -573,12 +623,14 @@ int RunEvaluation(int argc, char* argv[]) {
                 sampled = infer(device);
             }
             const int64_t* sampledData = sampled.data_ptr<int64_t>();
-            for (int i = 0; i < n; ++i) {
-                candActs[i] = (int)sampledData[i];
-                baseActs[i] = (int)sampledData[n + i];
+            for (int j = 0; j < batchN; ++j) {
+                int i = active[j];
+                candActs[i] = (int)sampledData[j];
+                baseActs[i] = (int)sampledData[batchN + j];
             }
 
-            workers.Run(n, [&](int i) {
+            workers.Run(batchN, [&](int j) {
+                int i = active[j];
                 auto& g = *matches[i];
                 auto arena = g.arena;
                 auto& curState = g.curState;
@@ -614,6 +666,7 @@ int RunEvaluation(int argc, char* argv[]) {
             g.prevBlue = blueAct;
             g.prevOrange = orangeAct;
             g.totalSteps++;
+            if (g.overtime) g.otSteps++;
 
             const auto& cP = curState.players[candIdx];
             const auto& bP = curState.players[baseIdx];
@@ -656,13 +709,8 @@ int RunEvaluation(int argc, char* argv[]) {
                 }
                 if (candScored) { g.candGoals++; }
                 else { g.baseGoals++; }
-                g.kickoffSetter.ResetArena(arena);
-                curState = GameState(arena);
-                g.mr.Reset(curState);
-                g.tracker.ResetKickoff(curState);
-                g.prevBlue = {};
-                g.prevOrange = {};
-                g.prevCandFlip = g.prevBaseFlip = false;
+                if (g.overtime) g.finished = true;  // golden goal
+                else g.ResetToKickoff();
             }
 
             });
@@ -671,6 +719,30 @@ int RunEvaluation(int argc, char* argv[]) {
 
         for (const auto& gp : matches) {
             const auto& g = *gp;
+            int regC = overtimeSteps > 0 ? g.regCand : g.candGoals;
+            int regB = overtimeSteps > 0 ? g.regBase : g.baseGoals;
+            // The regulation score is captured when the overtime phase starts. With overtime enabled
+            // the loop always enters that phase once, even if no game is tied.
+            bool capped = g.overtime && g.candGoals == g.baseGoals;
+            if (regC == regB) regDrawDist[regC]++;
+            if (g.overtime) {
+                otGames++;
+                otTotalSteps += g.otSteps;
+                if (g.candGoals > g.baseGoals) otWins++;
+                else if (g.baseGoals > g.candGoals) otLosses++;
+                else otCapped++;
+            }
+            if (!gamesFile.empty()) {
+                perGame << "{\"game\": " << g.index
+                        << ", \"overtime\": " << (g.overtime ? "true" : "false")
+                        << ", \"overtime_seconds\": " << std::setprecision(2) << std::fixed << (g.otSteps * (tickSkip / 120.0))
+                        << ", \"regulation_us\": " << regC
+                        << ", \"regulation_nexto\": " << regB
+                        << ", \"final_us\": " << g.candGoals
+                        << ", \"final_nexto\": " << g.baseGoals
+                        << ", \"capped\": " << (capped ? "true" : "false")
+                        << "}\n";
+            }
             if (g.candGoals > g.baseGoals) candWins++;
             else if (g.baseGoals > g.candGoals) baseWins++;
             else ties++;
@@ -732,7 +804,32 @@ int RunEvaluation(int argc, char* argv[]) {
     std::cout << ", ";
     emitSide("nexto", totBase);
     std::cout << "}";
+    {
+        double avgOt = otGames > 0 ? (otTotalSteps * (tickSkip / 120.0)) / otGames : 0.0;
+        std::cout << ", \"overtime\": {"
+                  << "\"enabled\": " << (overtimeSteps > 0 ? "true" : "false")
+                  << ", \"cap_seconds\": " << overtimeSeconds
+                  << ", \"games\": " << otGames
+                  << ", \"wins_us\": " << otWins
+                  << ", \"wins_nexto\": " << otLosses
+                  << ", \"capped_draws\": " << otCapped
+                  << ", \"avg_seconds\": " << avgOt
+                  << ", \"total_seconds\": " << (otTotalSteps * (tickSkip / 120.0))
+                  << ", \"regulation_draw_scores\": {";
+        bool first = true;
+        for (const auto& kv : regDrawDist) {
+            if (!first) std::cout << ", ";
+            first = false;
+            std::cout << "\"" << kv.first << "-" << kv.first << "\": " << kv.second;
+        }
+        std::cout << "}}";
+    }
     std::cout << "}\n";
+    if (!gamesFile.empty()) {
+        std::ofstream gf(gamesFile);
+        gf << perGame.str();
+        if (!gf) throw std::runtime_error("Cannot write games file: " + gamesFile);
+    }
     return 0;
 }
 

@@ -7,7 +7,7 @@ set -u
 cd /root/rl-freestyle-bot-nexto || exit 1
 export LD_LIBRARY_PATH="/opt/conda/lib/python3.11/site-packages/torch/lib:/opt/conda/lib:$LD_LIBRARY_PATH"
 exec python3 -u - "$@" <<'PY'
-import fcntl, json, math, os, signal, shutil, subprocess, sys, tempfile, threading, time, traceback
+import fcntl, gzip, json, math, os, signal, shutil, subprocess, sys, tempfile, threading, time, traceback
 from pathlib import Path
 
 ROOT = Path("/root/rl-freestyle-bot")
@@ -28,6 +28,8 @@ RESET_MIN_STEPS = 350400512
 THREADS = 16
 TIMEOUT = 1800
 MIN_FREE_VRAM_MIB = 6144
+OVERTIME_SECS = 300
+GAMES_DIR = DATA / "nexto_eval_games"
 
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -61,7 +63,10 @@ def last_boundary():
                 continue
     if not records:
         return -1
-    r = records[-1]
+    scheduled = [x for x in records if not x.get("one_off")]
+    if not scheduled:
+        return -1
+    r = scheduled[-1]
     s = int(r.get("steps", 0))
     if s >= RESET_MIN_STEPS and int(r.get("seconds_per_game", 0)) == MATCH_SECS:
         return (s // STEP) * STEP
@@ -134,7 +139,14 @@ def parse_result(lines, returncode):
     counts = [int(out[k]) for k in ("cand_wins", "base_wins", "ties")]
     if any(v < 0 for v in counts) or sum(counts) != MATCHES:
         raise RuntimeError(f"Evaluator returned {counts}, expected {MATCHES} completed matches")
-    if abs(float(out["sim_minutes"]) - MATCHES * MATCH_SECS / 60.0) > 0.01:
+    ot = out.get("overtime")
+    if not isinstance(ot, dict) or not ot.get("enabled"):
+        raise RuntimeError("Evaluator did not return overtime results")
+    ot_counts = [int(ot["wins_us"]), int(ot["wins_nexto"]), int(ot["capped_draws"])]
+    if sum(ot_counts) != int(ot["games"]) or ot_counts[2] != counts[2]:
+        raise RuntimeError(f"Inconsistent overtime results: {ot}")
+    expected = MATCHES * MATCH_SECS / 60.0 + float(ot["total_seconds"]) / 60.0
+    if abs(float(out["sim_minutes"]) - expected) > 0.02:
         raise RuntimeError(f"Unexpected simulated duration: {out['sim_minutes']}")
     return out
 
@@ -153,7 +165,8 @@ def run_eval(ckpt, snap, device):
     cmd = ["nice", "-n", "10", str(BINARY), "--cand", str(snap), "--base", str(BASE),
            "--meshes", "collision_meshes", "--matches", str(MATCHES), "--seconds", str(MATCH_SECS),
            "--device", device, "--threads", str(THREADS), "--batch-size", str(MATCHES),
-           "--progress-file", str(PROGRESS)]
+           "--progress-file", str(PROGRESS), "--overtime-seconds", str(OVERTIME_SECS),
+           "--games-file", str(Path(snap) / "games.jsonl")]
     lines = []
     log(f"eval started for {ckpt}: {MATCHES} x {MATCH_SECS}s vs original Nexto, device={device}, threads={THREADS}")
     status("running", steps=ckpt, device=device, matches=MATCHES, seconds_per_game=MATCH_SECS)
@@ -181,7 +194,18 @@ def run_eval(ckpt, snap, device):
             stop_process(child)
     reader.join(timeout=5)
     child = None
-    return parse_result(lines, code)
+    out = parse_result(lines, code)
+    games = [json.loads(l) for l in (Path(snap) / "games.jsonl").read_text().splitlines() if l.strip()]
+    if len(games) != MATCHES:
+        raise RuntimeError(f"Evaluator recorded {len(games)} per-game results; expected {MATCHES}")
+    GAMES_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    dest = GAMES_DIR / f"{ckpt}_{stamp}.jsonl.gz"
+    with gzip.open(dest, "wt", encoding="utf-8") as f:
+        for game in games:
+            f.write(json.dumps(game) + "\n")
+    out["per_game_file"] = str(dest)
+    return out
 
 def record(ckpt, out, duration):
     ckpt = int(ckpt)
@@ -223,6 +247,13 @@ def record(ckpt, out, duration):
             return " ".join(parts)
         line += " | goals_us " + fmt("us") + " | goals_nexto " + fmt("nexto")
 
+    ot = out.get("overtime")
+    if isinstance(ot, dict):
+        dist = ", ".join(f"{k}: {v}" for k, v in ot.get("regulation_draw_scores", {}).items())
+        line += (f" | overtime games={ot['games']} wins_us={ot['wins_us']} wins_nexto={ot['wins_nexto']} "
+                 f"avg_seconds={float(ot['avg_seconds']):.1f} capped_draws={ot['capped_draws']} "
+                 f"regulation_draws=[{dist}]")
+
     rec = {
         "time": t, "steps": ckpt, "ckpt": str(ckpt), "games": n,
         "seconds_per_game": MATCH_SECS,
@@ -236,6 +267,13 @@ def record(ckpt, out, duration):
         "flips_us_per_min": round(float(out["cand_flips_per_min"]), 2),
         "duration_seconds": round(duration, 2),
     }
+    if isinstance(ot, dict):
+        ot = dict(ot)
+        ot["losses_us"] = ot["wins_nexto"]
+        ot["losses_nexto"] = ot["wins_us"]
+        rec["overtime"] = ot
+    if out.get("per_game_file"):
+        rec["per_game_file"] = out["per_game_file"]
     if isinstance(out.get("goal_breakdown"), dict):
         rec["goal_breakdown"] = out["goal_breakdown"]
     # Persist the result before publishing it, so an output write failure does not lose the games.
@@ -409,6 +447,16 @@ def guard_copy(ckpt, dest):
         raise RuntimeError(f"checkpoint {ckpt} no longer on disk")
     copy_ckpt(src, dest)
 
+
+def remember_eval(g, ckpt, wr):
+    """Record every scheduled eval, including new-best evals, so 'in a row' means consecutive evals."""
+    recent = list(g.get("recent_win_rates", []))
+    if recent and int(recent[-1].get("steps", -1)) == int(ckpt):
+        recent[-1] = {"steps": int(ckpt), "win_rate": float(wr)}
+    else:
+        recent.append({"steps": int(ckpt), "win_rate": float(wr)})
+    g["recent_win_rates"] = recent[-4:]
+
 def guard_after_eval(ckpt, rec):
     """Guard rules (revised Jan 1 2027):
     - Reference = max(post-reset baseline, confirmed best). No fixed 0.44 floor.
@@ -421,6 +469,9 @@ def guard_after_eval(ckpt, rec):
     if not g or not g.get("enabled", True):
         return
     if ckpt < int(g.get("start_steps", 0)):
+        return
+    if g.get("overtime") and not (rec.get("overtime") or {}).get("enabled"):
+        log(f"guard: skipping eval {ckpt}; guard is based on overtime evals and this eval has no overtime")
         return
     wr = float(rec["win_rate"])
     baseline = float(g.get("baseline_win_rate", 0.39))
@@ -438,6 +489,7 @@ def guard_after_eval(ckpt, rec):
                 g["best_steps"] = ckpt
                 g["pending_best"] = None
                 g["bad_streak"] = 0
+                remember_eval(g, ckpt, wr)
                 save_guard(g)
                 log_guard_event({"event": "new_best_confirmed", "steps": ckpt, "win_rate": wr,
                                  "confirmed_by": ckpt, "note": "single 2000-game eval cleared previous best by >= 2 points"})
@@ -458,6 +510,7 @@ def guard_after_eval(ckpt, rec):
             g["best_steps"] = int(lower["steps"])
             g["pending_best"] = None
             g["bad_streak"] = 0
+            remember_eval(g, ckpt, wr)
             save_guard(g)
             log_guard_event({"event": "new_best_confirmed", "steps": int(lower["steps"]),
                              "win_rate": float(lower["win_rate"]), "confirmed_by": ckpt})
@@ -468,6 +521,7 @@ def guard_after_eval(ckpt, rec):
         except Exception as e:
             log(f"guard: could not save candidate best {ckpt}: {e}")
         g["bad_streak"] = 0
+        remember_eval(g, ckpt, wr)
         save_guard(g)
         log_guard_event({"event": "candidate_best", "steps": ckpt, "win_rate": wr,
                          "confirmed_best": confirmed, "note": "bar not raised until confirmed"})
@@ -478,10 +532,8 @@ def guard_after_eval(ckpt, rec):
         g["bad_streak"] = int(g.get("bad_streak", 0)) + 1
     else:
         g["bad_streak"] = 0
+    remember_eval(g, ckpt, wr)
     recent = list(g.get("recent_win_rates", []))
-    recent.append({"steps": ckpt, "win_rate": wr})
-    recent = recent[-4:]
-    g["recent_win_rates"] = recent
     sustained_threshold = ref - GUARD_SUSTAINED_MARGIN
     sustained = (
         len(recent) >= 2

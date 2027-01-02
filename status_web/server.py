@@ -242,7 +242,9 @@ class Cache:
         critic_lr = 3.0e-4 if in_warmup else 1.5e-4
 
         latest_eval = evals[-1] if evals else None
-        best_eval = max(evals, key=lambda e: (e.get("win_rate", 0), e.get("goal_diff", -999))) if evals else None
+        ot_evals = [e for e in evals if (e.get("overtime") or {}).get("enabled")]
+        comparable = ot_evals if ot_evals else evals
+        best_eval = max(comparable, key=lambda e: (e.get("win_rate", 0), e.get("goal_diff", -999))) if comparable else None
 
         # Paused Wall Freestyle snapshot
         fs_st = safe_json(FREESTYLE_DATA / "training_stats.json")
@@ -306,7 +308,8 @@ class Cache:
                 "nexto_evals": evals,
                 "latest_eval": latest_eval,
                 "best_eval": best_eval,
-                "eval_schedule": "2000 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)",
+                "eval_schedule": "2000 × 180s head-to-head matches vs frozen original Nexto, golden-goal overtime (max 5 min), every 50M steps (with 95% Wilson range)",
+                "overtime_calibration": safe_json(FLEUBOT_DATA / "nexto_overtime_calibration.json"),
                 "eval_status": safe_json(FLEUBOT_DATA / "nexto_eval_status.json"),
                 "eval_progress": safe_json(FLEUBOT_DATA / "nexto_eval_progress.json"),
                 "eval_guard": safe_json(FLEUBOT_DATA / "nexto_guard_state.json"),
