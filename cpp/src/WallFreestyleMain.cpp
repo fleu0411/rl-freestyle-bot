@@ -106,7 +106,7 @@ void StepCallback(Learner* learner, const std::vector<GameState>& states, Report
         static uint64_t lastLrIter = 0;
         if (iter != lastLrIter) {
             lastLrIter = iter;
-            learner->ppo->SetLearningRates(lr_pol, lr_crt);
+            learner->SetScheduledLearningRates(lr_pol, lr_crt);
         }
     }
 
@@ -289,6 +289,12 @@ int main(int argc, char* argv[]) {
 
     // Start the rolling window at the resume point so initial episodes are included.
     g_stats.GetRolling(g_startTs, g_wfCfg.rolling_window_steps);
+    // Keep synchronous, on-policy collection by default: the asynchronous benchmark
+    // was faster but reduced air touches and chain length. Set GGL_ASYNC_COLLECTION=1
+    // to enable asynchronous collection experimentally.
+    setenv("GGL_ASYNC_COLLECTION", "0", 0);
+    setenv("GGL_DEFER_PPO_METRICS", "1", 0);
+    setenv("GGL_KEEP_CUDA_CACHE", "1", 0);
     learner->Start();
     delete learner;
     return 0;

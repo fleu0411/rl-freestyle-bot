@@ -1,0 +1,771 @@
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+@@ -1,4 +1,9 @@
+ #include "Learner.h"
++#include <cstdlib>
++#include <atomic>
++#include <memory>
++#include <exception>
++#include <functional>
+ 
+ // Frozen external opponent hooks (implemented by the training kit).
+ int (*ExternalOpponent_Select)(float roll) = NULL;
+@@ -15,6 +20,8 @@
+ 
+ #ifdef RG_CUDA_SUPPORT
+ #include <c10/cuda/CUDACachingAllocator.h>
++#include <c10/cuda/CUDAGuard.h>
++#include <c10/cuda/CUDAStream.h>
+ #endif
+ #include <private/GigaLearnCPP/PPO/ExperienceBuffer.h>
+ #include <private/GigaLearnCPP/PPO/GAE.h>
+@@ -220,6 +227,10 @@
+ constexpr const char* STATS_FILE_NAME = "RUNNING_STATS.json";
+ 
+ void GGL::Learner::Save() {
++	// Checkpoints must contain a consistent model after any in-flight update.
++	if (waitAsyncLearning)
++		waitAsyncLearning();
++
+ 	if (config.checkpointFolder.empty())
+ 		RG_ERR_CLOSE("Learner::Save(): Cannot save because config.checkpointSaveFolder is not set");
+ 
+@@ -467,6 +478,14 @@
+ 	}
+ }
+ 
++static torch::Tensor StagePinned(torch::Tensor& buffer, const torch::Tensor& src) {
++	if (!buffer.defined() || buffer.sizes() != src.sizes() || buffer.scalar_type() != src.scalar_type()) {
++		buffer = torch::empty(src.sizes(), torch::TensorOptions().dtype(src.scalar_type()).device(torch::kCPU).pinned_memory(true));
++	}
++	buffer.copy_(src);
++	return buffer;
++}
++
+ void GGL::Learner::Start() {
+ 
+ 	bool render = config.renderMode;
+@@ -515,6 +534,287 @@
+ 		auto trajectories = std::vector<Trajectory>(numPlayers, Trajectory{});
+ 		int maxEpisodeLength = (int)(config.ppo.maxEpisodeDuration * (120.f / config.tickSkip));
+ 
++
++		auto envEnabled = [](const char* name) {
++			const char* v = std::getenv(name);
++			return v && std::string(v) == "1";
++		};
++		const bool asyncEnabled = envEnabled("GGL_ASYNC_COLLECTION") && !render &&
++			!config.trainAgainstOldVersions && !config.savePolicyVersions &&
++			!config.standardizeObs && !config.skillTracker.enabled && !ExternalOpponent_Select;
++		const bool keepCudaCache = envEnabled("GGL_KEEP_CUDA_CACHE");
++		const bool refreshMidRollout = envEnabled("GGL_ASYNC_REFRESH");
++		bool refreshMidRolloutInitialized = false;
++		const bool pinnedInference = envEnabled("GGL_PINNED_MEMORY") && ppo->device.is_cuda();
++
++		struct Pipeline {
++			ModelSet snapshot;
++			std::thread worker;
++			std::atomic<bool> workerDone{false};
++			bool refreshAhead = false;
++			std::exception_ptr error;
++			std::shared_ptr<Report> report;
++			int stepsCollected = 0;
++			float collectionTime = 0;
++			Timer wall;
++			torch::Tensor pinnedObs, pinnedMasks;
++#ifdef RG_CUDA_SUPPORT
++			std::unique_ptr<c10::cuda::CUDAStream> collectStream, learnStream;
++#endif
++			~Pipeline() {
++				if (worker.joinable()) worker.join();
++				snapshot.Free();
++			}
++		} pipeline;
++
++		auto syncDevices = [&]() {
++#ifdef RG_CUDA_SUPPORT
++			if (asyncEnabled && ppo->device.is_cuda()) {
++				c10::cuda::getDefaultCUDAStream().synchronize();
++				if (pipeline.collectStream) pipeline.collectStream->synchronize();
++				if (pipeline.learnStream) pipeline.learnStream->synchronize();
++			}
++#endif
++		};
++		auto snapshotPolicy = [&]() {
++			torch::NoGradGuard noGrad;
++			syncDevices();
++			for (const char* name : {"shared_head", "policy"}) {
++				Model* src = ppo->models[name];
++				if (!src) continue;
++				Model* dst = pipeline.snapshot[name];
++				if (!dst) {
++					dst = src->MakeClone();
++					pipeline.snapshot.Add(dst);
++					for (auto& param : dst->parameters()) param.set_requires_grad(false);
++				} else {
++					auto from = src->parameters();
++					auto to = dst->parameters();
++					RG_ASSERT(from.size() == to.size());
++					for (size_t i = 0; i < from.size(); ++i) to[i].copy_(from[i]);
++					dst->_seqHalfOutdated = true;
++				}
++			}
++			syncDevices();
++		};
++
++		if (asyncEnabled) {
++#ifdef RG_CUDA_SUPPORT
++			if (ppo->device.is_cuda()) {
++				if (!envEnabled("GGL_ASYNC_DEFAULT_STREAM")) pipeline.collectStream = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getStreamFromPool(true));
++				pipeline.learnStream = std::make_unique<c10::cuda::CUDAStream>(c10::cuda::getDefaultCUDAStream());
++			}
++#endif
++			snapshotPolicy();
++			asyncLearningActive = true;
++			RG_LOG("Async collection enabled: collection uses a policy snapshot and may lag PPO by one iteration.");
++		}
++
++		auto consume = [&](Trajectory& combinedTraj, Report& report, int stepsCollected, float collectionTime, bool isFirstIteration) {
++				Timer consumptionTimer = {};
++				{ // Process timesteps
++					RG_NO_GRAD;
++
++					// Make and transpose tensors
++					torch::Tensor tStates = torch::tensor(combinedTraj.states).reshape({ -1, obsSize });
++					torch::Tensor tActionMasks = torch::tensor(combinedTraj.actionMasks).reshape({ -1, numActions });
++					torch::Tensor tActions = torch::tensor(combinedTraj.actions);
++					torch::Tensor tLogProbs = torch::tensor(combinedTraj.logProbs);
++					torch::Tensor tRewards = torch::tensor(combinedTraj.rewards);
++					torch::Tensor tTerminals = torch::tensor(combinedTraj.terminals);
++
++					// States we truncated at (there could be none)
++					torch::Tensor tNextTruncStates;
++					if (!combinedTraj.nextStates.empty())
++						tNextTruncStates = torch::tensor(combinedTraj.nextStates).reshape({ -1, obsSize });
++
++					report["Average Step Reward"] = tRewards.mean().item<float>();
++					report["Collected Timesteps"] = stepsCollected;
++					
++					torch::Tensor tValPreds;
++					torch::Tensor tTruncValPreds;
++
++					if (ppo->device.is_cpu()) {
++						// Predict values all at once
++						tValPreds = ppo->InferCritic(tStates.to(ppo->device, true, true)).cpu();
++						if (tNextTruncStates.defined())
++							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
++					} else {
++						// Predict values using minibatching
++						tValPreds = torch::zeros({ (int64_t)combinedTraj.Length() });
++						for (int i = 0; i < combinedTraj.Length(); i += ppo->config.miniBatchSize) {
++							int start = i;
++							int end = RS_MIN(i + ppo->config.miniBatchSize, combinedTraj.Length());
++							torch::Tensor tStatesPart = tStates.slice(0, start, end);
++
++							auto valPredsPart = ppo->InferCritic(tStatesPart.to(ppo->device, true, true)).cpu();
++							RG_ASSERT(valPredsPart.size(0) == (end - start));
++							tValPreds.slice(0, start, end).copy_(valPredsPart, true);
++						}
++
++						if (tNextTruncStates.defined()) {
++							// This really just should never happen
++							// If this is ever actually a real problem in a legitimate use case, ping Zealan in the dead of night
++							RG_ASSERT(tNextTruncStates.size(0) <= ppo->config.miniBatchSize);
++
++							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
++						}
++					}
++
++					report["Episode Length"] = 1.f / (tTerminals == 1).to(torch::kFloat32).mean().item<float>();
++
++					Timer gaeTimer = {};
++					// Run GAE
++					torch::Tensor tAdvantages, tTargetVals, tReturns;
++					float rewClipPortion;
++					GAE::Compute(
++						tRewards, tTerminals, tValPreds, tTruncValPreds,
++						tAdvantages, tTargetVals, tReturns, rewClipPortion,
++						config.ppo.gaeGamma, config.ppo.gaeLambda, returnStat ? returnStat->GetSTD() : 1, config.ppo.rewardClipRange
++					);
++					report["GAE Time"] = gaeTimer.Elapsed();
++					report["Clipped Reward Portion"] = rewClipPortion;
++
++					if (returnStat) {
++						report["GAE/Returns STD"] = returnStat->GetSTD();
++
++						int numToIncrement = RS_MIN(config.maxReturnSamples, tReturns.size(0));
++						if (numToIncrement > 0) {
++							auto selectedReturns = tReturns.index_select(0, torch::randint(tReturns.size(0), { (int64_t)numToIncrement }));
++							returnStat->Increment(TENSOR_TO_VEC<float>(selectedReturns));
++						}
++					}
++					report["GAE/Avg Return"] = tReturns.abs().mean().item<float>();
++					report["GAE/Avg Advantage"] = tAdvantages.abs().mean().item<float>();
++					report["GAE/Avg Val Target"] = tTargetVals.abs().mean().item<float>();
++
++					// Set experience buffer
++					experience.data.actions = tActions;
++					experience.data.logProbs = tLogProbs;
++					experience.data.actionMasks = tActionMasks;
++					experience.data.states = tStates;
++					experience.data.advantages = tAdvantages;
++					experience.data.targetValues = tTargetVals;
++				}
++
++				// Free CUDA cache
++#ifdef RG_CUDA_SUPPORT
++				if (ppo->device.is_cuda() && !asyncEnabled && !keepCudaCache)
++					c10::cuda::CUDACachingAllocator::emptyCache();
++#endif
++
++				// Learn
++				Timer learnTimer = {};
++				ppo->Learn(experience, report, isFirstIteration);
++				report["PPO Learn Time"] = learnTimer.Elapsed();
++
++			return (float)consumptionTimer.Elapsed();
++
++		};
++
++		auto commit = [&](Report& report, int stepsCollected, float collectionTime, float consumptionTime, float asyncWallTime) {
++				// Set metrics
++				report["Collection Time"] = collectionTime;
++				report["Consumption Time"] = consumptionTime;
++				report["Collection Steps/Second"] = stepsCollected / collectionTime;
++				report["Consumption Steps/Second"] = stepsCollected / consumptionTime;
++				report["Overall Steps/Second"] = stepsCollected / (asyncEnabled && asyncWallTime > 0 ? asyncWallTime : (collectionTime + consumptionTime));
++
++				uint64_t prevTimesteps = totalTimesteps;
++				totalTimesteps += stepsCollected;
++				report["Total Timesteps"] = totalTimesteps;
++				totalIterations++;
++				report["Total Iterations"] = totalIterations;
++
++				if (versionMgr)
++					versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps);
++
++				if (saveQueued) {
++					if (!config.checkpointFolder.empty())
++						Save();
++					exit(0);
++				}
++
++				if (!config.checkpointFolder.empty()) {
++					if (totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave) {
++						// Auto-save
++						Save();
++					}
++				}
++
++				report.Finish();
++
++				if (metricSender)
++					metricSender->Send(report);
++
++				report.Display(
++					{
++						"Average Step Reward",
++						"Policy Entropy",
++						"KL Div Loss",
++				"Critic Loss",
++						"First Accuracy",
++						"",
++						"Policy Update Magnitude",
++						"Critic Update Magnitude",
++						"Shared Head Update Magnitude",
++						"",
++						"Collection Steps/Second",
++						"Consumption Steps/Second",
++						"Overall Steps/Second",
++						"",
++						"Collection Time",
++						"-Inference Time",
++						"-Env Step Time",
++						"Consumption Time",
++						"-GAE Time",
++						"-PPO Learn Time"
++						"",
++						"Collected Timesteps",
++						"Total Timesteps",
++						"Total Iterations"
++					}
++				);
++
++		};
++
++		auto finishPending = [&]() {
++			if (!pipeline.worker.joinable()) return;
++			pipeline.worker.join();
++			if (pipeline.error) {
++				auto e = pipeline.error;
++				pipeline.error = nullptr;
++				std::rethrow_exception(e);
++			}
++			syncDevices();
++			pipeline.refreshAhead = true;
++			float wall = (float)pipeline.wall.Elapsed();
++			pipeline.wall.Reset();
++			auto completed = std::move(pipeline.report);
++			commit(*completed, pipeline.stepsCollected, pipeline.collectionTime,
++			       (float)(*completed)["Consumption Time"], wall);
++		};
++		auto applyPendingLR = [&]() {
++			if (hasPendingLR) {
++				hasPendingLR = false;
++				ppo->SetLearningRates(pendingPolicyLR, pendingCriticLR);
++			}
++		};
++
++		struct ClearCallback {
++			Learner* learner;
++			~ClearCallback() {
++				learner->waitAsyncLearning = nullptr;
++				learner->asyncLearningActive = false;
++			}
++		} clearCallback{this};
++		if (asyncEnabled) waitAsyncLearning = finishPending;
++
++		struct PipelineJoiner {
++			Pipeline& p;
++			~PipelineJoiner() { if (p.worker.joinable()) p.worker.join(); }
++		} pipelineJoiner{pipeline};
++
+ 		while (true) {
+ 			Report report = {};
+ 
+@@ -592,6 +892,18 @@
+ 
+ 					for (int step = 0; combinedTraj.Length() < config.ppo.tsPerItr || render; step++, stepsCollected += numRealPlayers) {
+ 						Timer stepTimer = {};
++				// If PPO finished during this rollout, use the newer policy for the
++				// remaining steps. Each action still stores its own behavior log-probability.
++				if (asyncEnabled && refreshMidRollout) {
++					if (pipeline.worker.joinable() && pipeline.workerDone.load())
++						finishPending();
++					if (pipeline.refreshAhead) {
++						applyPendingLR();
++						snapshotPolicy();
++						pipeline.refreshAhead = false;
++					}
++				}
++
+ 						envSet->Reset();
+ 						envStepTime += stepTimer.Elapsed();
+ 
+@@ -627,8 +939,14 @@
+ 
+ 						if (!render) {
+ 							for (int newPlayerIdx : newPlayerIndices) {
+-								trajectories[newPlayerIdx].states += envSet->state.obs.GetRow(newPlayerIdx);
+-								trajectories[newPlayerIdx].actionMasks += envSet->state.actionMasks.GetRow(newPlayerIdx);
++								{
++					const auto& obsRows = envSet->state.obs;
++					const auto& maskRows = envSet->state.actionMasks;
++					auto obsBegin = obsRows.data.begin() + (size_t)newPlayerIdx * obsRows.size[1];
++					auto maskBegin = maskRows.data.begin() + (size_t)newPlayerIdx * maskRows.size[1];
++					trajectories[newPlayerIdx].states.insert(trajectories[newPlayerIdx].states.end(), obsBegin, obsBegin + obsRows.size[1]);
++					trajectories[newPlayerIdx].actionMasks.insert(trajectories[newPlayerIdx].actionMasks.end(), maskBegin, maskBegin + maskRows.size[1]);
++				}
+ 							}
+ 						}
+ 
+@@ -652,10 +970,23 @@
+ 							tActions.index_copy_(0, tNewPlayerIndices, tNewActions.cpu());
+ 							tActions.index_copy_(0, tOldPlayerIndices, tOldActions.cpu());
+ 						} else {
+-							torch::Tensor tdStates = tStates.to(ppo->device, true);
+-							torch::Tensor tdActionMasks = tActionMasks.to(ppo->device, true);
+-							ppo->InferActions(tdStates, tdActionMasks, &tActions, &tLogProbs);
+-							tActions = tActions.cpu();
++				torch::Tensor inputStates = tStates;
++				torch::Tensor inputMasks = tActionMasks;
++				ModelSet* collectionModels = nullptr;
++				if (asyncEnabled) collectionModels = &pipeline.snapshot;
++				if (pinnedInference) {
++					inputStates = StagePinned(pipeline.pinnedObs, tStates);
++					inputMasks = StagePinned(pipeline.pinnedMasks, tActionMasks);
++				}
++#ifdef RG_CUDA_SUPPORT
++				c10::cuda::OptionalCUDAStreamGuard collectionGuard;
++				if (asyncEnabled && pipeline.collectStream)
++					collectionGuard.reset_stream(*pipeline.collectStream);
++#endif
++				torch::Tensor tdStates = inputStates.to(ppo->device, true);
++				torch::Tensor tdActionMasks = inputMasks.to(ppo->device, true);
++				ppo->InferActions(tdStates, tdActionMasks, &tActions, &tLogProbs, collectionModels);
++				tActions = tActions.cpu();
+ 						}
+ 						inferTime += inferTimer.Elapsed();
+ 
+@@ -665,6 +996,13 @@
+ 							for (int oi : oldPlayerIndices) extMask[oi] = 1;
+ 							if (ExternalOpponent_Act) ExternalOpponent_Act(envSet->state.gameStates, envSet->state.arenaPlayerStartIdx, extMask.data(), numPlayers);
+ 						}
++#ifdef RG_CUDA_SUPPORT
++				if (asyncEnabled && pipeline.collectStream)
++					tLogProbs = [&]() {
++						c10::cuda::CUDAStreamGuard g(*pipeline.collectStream);
++						return tLogProbs.cpu();
++					}();
++#endif
+ 						FList newLogProbs;
+ 						if (tLogProbs.defined() && !render)
+ 							newLogProbs = TENSOR_TO_VEC<float>(tLogProbs);	
+@@ -736,7 +1074,11 @@
+ 
+ 								if (terminalType == RLGC::TerminalType::TRUNCATED) {
+ 									// Truncation requires an additional next state for the critic
+-									traj.nextStates += envSet->state.obs.GetRow(newPlayerIdx);
++									{
++							const auto& rows = envSet->state.obs;
++							auto begin = rows.data.begin() + (size_t)newPlayerIdx * rows.size[1];
++							traj.nextStates.insert(traj.nextStates.end(), begin, begin + rows.size[1]);
++						}
+ 								}
+ 
+ 								combinedTraj.Append(traj);
+@@ -750,165 +1092,45 @@
+ 				}
+ 				float collectionTime = collectionTimer.Elapsed();
+ 
+-				Timer consumptionTimer = {};
+-				{ // Process timesteps
+-					RG_NO_GRAD;
+-
+-					// Make and transpose tensors
+-					torch::Tensor tStates = torch::tensor(combinedTraj.states).reshape({ -1, obsSize });
+-					torch::Tensor tActionMasks = torch::tensor(combinedTraj.actionMasks).reshape({ -1, numActions });
+-					torch::Tensor tActions = torch::tensor(combinedTraj.actions);
+-					torch::Tensor tLogProbs = torch::tensor(combinedTraj.logProbs);
+-					torch::Tensor tRewards = torch::tensor(combinedTraj.rewards);
+-					torch::Tensor tTerminals = torch::tensor(combinedTraj.terminals);
+-
+-					// States we truncated at (there could be none)
+-					torch::Tensor tNextTruncStates;
+-					if (!combinedTraj.nextStates.empty())
+-						tNextTruncStates = torch::tensor(combinedTraj.nextStates).reshape({ -1, obsSize });
+-
+-					report["Average Step Reward"] = tRewards.mean().item<float>();
+-					report["Collected Timesteps"] = stepsCollected;
+-					
+-					torch::Tensor tValPreds;
+-					torch::Tensor tTruncValPreds;
+-
+-					if (ppo->device.is_cpu()) {
+-						// Predict values all at once
+-						tValPreds = ppo->InferCritic(tStates.to(ppo->device, true, true)).cpu();
+-						if (tNextTruncStates.defined())
+-							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
+-					} else {
+-						// Predict values using minibatching
+-						tValPreds = torch::zeros({ (int64_t)combinedTraj.Length() });
+-						for (int i = 0; i < combinedTraj.Length(); i += ppo->config.miniBatchSize) {
+-							int start = i;
+-							int end = RS_MIN(i + ppo->config.miniBatchSize, combinedTraj.Length());
+-							torch::Tensor tStatesPart = tStates.slice(0, start, end);
+-
+-							auto valPredsPart = ppo->InferCritic(tStatesPart.to(ppo->device, true, true)).cpu();
+-							RG_ASSERT(valPredsPart.size(0) == (end - start));
+-							tValPreds.slice(0, start, end).copy_(valPredsPart, true);
+-						}
+-
+-						if (tNextTruncStates.defined()) {
+-							// This really just should never happen
+-							// If this is ever actually a real problem in a legitimate use case, ping Zealan in the dead of night
+-							RG_ASSERT(tNextTruncStates.size(0) <= ppo->config.miniBatchSize);
+-
+-							tTruncValPreds = ppo->InferCritic(tNextTruncStates.to(ppo->device, true, true)).cpu();
+-						}
+-					}
+-
+-					report["Episode Length"] = 1.f / (tTerminals == 1).to(torch::kFloat32).mean().item<float>();
+-
+-					Timer gaeTimer = {};
+-					// Run GAE
+-					torch::Tensor tAdvantages, tTargetVals, tReturns;
+-					float rewClipPortion;
+-					GAE::Compute(
+-						tRewards, tTerminals, tValPreds, tTruncValPreds,
+-						tAdvantages, tTargetVals, tReturns, rewClipPortion,
+-						config.ppo.gaeGamma, config.ppo.gaeLambda, returnStat ? returnStat->GetSTD() : 1, config.ppo.rewardClipRange
+-					);
+-					report["GAE Time"] = gaeTimer.Elapsed();
+-					report["Clipped Reward Portion"] = rewClipPortion;
+-
+-					if (returnStat) {
+-						report["GAE/Returns STD"] = returnStat->GetSTD();
+-
+-						int numToIncrement = RS_MIN(config.maxReturnSamples, tReturns.size(0));
+-						if (numToIncrement > 0) {
+-							auto selectedReturns = tReturns.index_select(0, torch::randint(tReturns.size(0), { (int64_t)numToIncrement }));
+-							returnStat->Increment(TENSOR_TO_VEC<float>(selectedReturns));
+-						}
+-					}
+-					report["GAE/Avg Return"] = tReturns.abs().mean().item<float>();
+-					report["GAE/Avg Advantage"] = tAdvantages.abs().mean().item<float>();
+-					report["GAE/Avg Val Target"] = tTargetVals.abs().mean().item<float>();
+ 
+-					// Set experience buffer
+-					experience.data.actions = tActions;
+-					experience.data.logProbs = tLogProbs;
+-					experience.data.actionMasks = tActionMasks;
+-					experience.data.states = tStates;
+-					experience.data.advantages = tAdvantages;
+-					experience.data.targetValues = tTargetVals;
++			if (asyncEnabled) {
++				finishPending();
++				applyPendingLR();
++				if (!refreshMidRollout || pipeline.refreshAhead || !refreshMidRolloutInitialized) {
++					snapshotPolicy();
+ 				}
++				pipeline.refreshAhead = false;
++				refreshMidRolloutInitialized = true;
+ 
+-				// Free CUDA cache
++				auto data = std::make_shared<Trajectory>(std::move(combinedTraj));
++				auto jobReport = std::make_shared<Report>(std::move(report));
++				pipeline.report = jobReport;
++				pipeline.stepsCollected = stepsCollected;
++				pipeline.workerDone.store(false);
++				pipeline.refreshAhead = false;
++				pipeline.collectionTime = collectionTime;
++				int jobSteps = stepsCollected;
++				pipeline.worker = std::thread([&, data, jobReport, jobSteps, collectionTime, isFirstIteration]() {
++					try {
+ #ifdef RG_CUDA_SUPPORT
+-				if (ppo->device.is_cuda())
+-					c10::cuda::CUDACachingAllocator::emptyCache();
++						c10::cuda::OptionalCUDAStreamGuard guard;
++						if (pipeline.learnStream) guard.reset_stream(*pipeline.learnStream);
+ #endif
+-
+-				// Learn
+-				Timer learnTimer = {};
+-				ppo->Learn(experience, report, isFirstIteration);
+-				report["PPO Learn Time"] = learnTimer.Elapsed();
+-
+-				// Set metrics
+-				float consumptionTime = consumptionTimer.Elapsed();
+-				report["Collection Time"] = collectionTime;
+-				report["Consumption Time"] = consumptionTime;
+-				report["Collection Steps/Second"] = stepsCollected / collectionTime;
+-				report["Consumption Steps/Second"] = stepsCollected / consumptionTime;
+-				report["Overall Steps/Second"] = stepsCollected / (collectionTime + consumptionTime);
+-
+-				uint64_t prevTimesteps = totalTimesteps;
+-				totalTimesteps += stepsCollected;
+-				report["Total Timesteps"] = totalTimesteps;
+-				totalIterations++;
+-				report["Total Iterations"] = totalIterations;
+-
+-				if (versionMgr)
+-					versionMgr->OnIteration(ppo, report, totalTimesteps, prevTimesteps);
+-
+-				if (saveQueued) {
+-					if (!config.checkpointFolder.empty())
+-						Save();
+-					exit(0);
+-				}
+-
+-				if (!config.checkpointFolder.empty()) {
+-					if (totalTimesteps / config.tsPerSave > prevTimesteps / config.tsPerSave) {
+-						// Auto-save
+-						Save();
+-					}
+-				}
+-
+-				report.Finish();
+-
+-				if (metricSender)
+-					metricSender->Send(report);
+-
+-				report.Display(
+-					{
+-						"Average Step Reward",
+-						"Policy Entropy",
+-						"KL Div Loss",
+-						"First Accuracy",
+-						"",
+-						"Policy Update Magnitude",
+-						"Critic Update Magnitude",
+-						"Shared Head Update Magnitude",
+-						"",
+-						"Collection Steps/Second",
+-						"Consumption Steps/Second",
+-						"Overall Steps/Second",
+-						"",
+-						"Collection Time",
+-						"-Inference Time",
+-						"-Env Step Time",
+-						"Consumption Time",
+-						"-GAE Time",
+-						"-PPO Learn Time"
+-						"",
+-						"Collected Timesteps",
+-						"Total Timesteps",
+-						"Total Iterations"
++						torch::AutoGradMode gradMode(true);
++						float ct = consume(*data, *jobReport, jobSteps, collectionTime, isFirstIteration);
++						(*jobReport)["Consumption Time"] = ct;
++#ifdef RG_CUDA_SUPPORT
++						if (pipeline.learnStream) pipeline.learnStream->synchronize();
++#endif
++					} catch (...) {
++						pipeline.error = std::current_exception();
+ 					}
+-				);
++					pipeline.workerDone.store(true);
++				});
++			} else {
++				float consumptionTime = consume(combinedTraj, report, stepsCollected, collectionTime, isFirstIteration);
++				commit(report, stepsCollected, collectionTime, consumptionTime, 0.f);
++			}
+ 			}
+ 		}
+ 		
+@@ -917,6 +1139,16 @@
+ 	}
+ }
+ 
++void GGL::Learner::SetScheduledLearningRates(float policyLR, float criticLR) {
++	if (asyncLearningActive) {
++		hasPendingLR = true;
++		pendingPolicyLR = policyLR;
++		pendingCriticLR = criticLR;
++	} else {
++		ppo->SetLearningRates(policyLR, criticLR);
++	}
++}
++
+ GGL::Learner::~Learner() {
+ 	delete ppo;
+ 	delete versionMgr;
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
+@@ -47,6 +47,11 @@
+ 		void StartQuitKeyThread(bool& quitPressed, std::thread& outThread);
+ 
+ 		void Save();
++		void SetScheduledLearningRates(float policyLR, float criticLR);
++		std::function<void()> waitAsyncLearning;
++		bool asyncLearningActive = false;
++		bool hasPendingLR = false;
++		float pendingPolicyLR = 0, pendingCriticLR = 0;
+ 		void Load();
+ 		void SaveStats(std::filesystem::path path);
+ 		void LoadStats(std::filesystem::path path);
+--- a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
++++ b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "PPOLearner.h"
+ 
+ #include <torch/nn/utils/convert_parameters.h>
+@@ -154,6 +155,25 @@
+ 		avgRatio,
+ 		avgClip;
+ 
++	const bool deferMetrics = []() {
++		const char* v = std::getenv("GGL_DEFER_PPO_METRICS");
++		return v && std::string(v) == "1";
++	}();
++	struct DeferredMetric {
++		MutAvgTracker* avg;
++		MutAvgTracker* policy;
++		torch::Tensor value;
++		torch::Tensor policyValue;
++	};
++	std::vector<DeferredMetric> deferred;
++	auto recordMetric = [&](MutAvgTracker& avg, const torch::Tensor& value) -> float {
++		if (deferMetrics) {
++			deferred.push_back({&avg, nullptr, value.detach().reshape({1}), torch::Tensor{}});
++			return 0.f;
++		}
++		return value.detach().cpu().item<float>();
++	};
++
+ 	// Save parameters first
+ 	auto policyBefore = models["policy"]->CopyParams();
+ 	auto criticBefore = models["critic"]->CopyParams();
+@@ -197,15 +217,17 @@
+ 						probs = InferPolicyProbsFromModels(models, obs, actionMasks, config.policyTemperature, false);
+ 						logProbs = probs.log().gather(-1, acts.unsqueeze(-1));
+ 						entropy = ComputeEntropy(probs, actionMasks, config.maskEntropy);
+-						curEntropy = entropy.detach().cpu().item<float>();
+-						avgEntropy += curEntropy;
++						curEntropy = deferMetrics ? 0.f : entropy.detach().cpu().item<float>();
++					if (deferMetrics) recordMetric(avgEntropy, entropy);
++					else avgEntropy += curEntropy;
+ 					}
+ 
+ 					logProbs = logProbs.view_as(oldProbs);
+ 
+ 					// Compute PPO loss
+ 					ratio = exp(logProbs - oldProbs);
+-					avgRatio += ratio.mean().detach().cpu().item<float>();
++					if (deferMetrics) recordMetric(avgRatio, ratio.mean());
++					else avgRatio += recordMetric(avgRatio, ratio.mean());
+ 					clipped = clamp(
+ 						ratio, 1 - config.clipRange, 1 + config.clipRange
+ 					);
+@@ -214,10 +236,14 @@
+ 					policyLoss = -min(
+ 						ratio * advantages, clipped * advantages
+ 					).mean();
+-					float curPolicyLoss = policyLoss.detach().cpu().item<float>();
+-					avgPolicyLoss += curPolicyLoss;
+-
+-					avgRelEntropyLoss += (curEntropy * config.entropyScale) / curPolicyLoss;
++					if (deferMetrics) {
++						recordMetric(avgPolicyLoss, policyLoss);
++						recordMetric(avgRelEntropyLoss, (entropy.detach() * config.entropyScale) / policyLoss.detach());
++					} else {
++						float curPolicyLoss = policyLoss.detach().cpu().item<float>();
++						avgPolicyLoss += curPolicyLoss;
++						avgRelEntropyLoss += (curEntropy * config.entropyScale) / curPolicyLoss;
++					}
+ 
+ 					ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
+ 
+@@ -242,7 +268,8 @@
+ 					// Compute value loss
+ 					vals = vals.view_as(targetValues);
+ 					criticLoss = mseLoss(vals, targetValues) * batchSizeRatio;
+-					avgCriticLoss += criticLoss.detach().cpu().item<float>();
++					if (deferMetrics) recordMetric(avgCriticLoss, criticLoss);
++					else avgCriticLoss += criticLoss.detach().cpu().item<float>();
+ 				}
+ 
+ 				if (trainPolicy) {
+@@ -252,10 +279,12 @@
+ 
+ 						auto logRatio = logProbs - oldProbs;
+ 						auto klTensor = (exp(logRatio) - 1) - logRatio;
+-						avgDivergence += klTensor.mean().detach().cpu().item<float>();
++						if (deferMetrics) recordMetric(avgDivergence, klTensor.mean());
++					else avgDivergence += klTensor.mean().detach().cpu().item<float>();
+ 
+ 						auto clipFraction = mean((abs(ratio - 1) > config.clipRange).to(kFloat));
+-						avgClip += clipFraction.cpu().item<float>();
++						if (deferMetrics) recordMetric(avgClip, clipFraction);
++					else avgClip += clipFraction.detach().cpu().item<float>();
+ 					}
+ 				}
+ 
+@@ -294,6 +323,16 @@
+ 		}
+ 	}
+ 
++	if (deferMetrics && !deferred.empty()) {
++		std::vector<torch::Tensor> values;
++		values.reserve(deferred.size());
++		for (auto& d : deferred) values.push_back(d.value.to(torch::kFloat32));
++		auto all = torch::cat(values).cpu();
++		const float* ptr = all.data_ptr<float>();
++		for (size_t i = 0; i < deferred.size(); ++i)
++			*deferred[i].avg += ptr[i];
++	}
++
+ 	// Compute magnitude of updates made to the policy and value estimator
+ 	auto policyAfter = models["policy"]->CopyParams();
+ 	auto criticAfter = models["critic"]->CopyParams();
