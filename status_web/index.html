@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fleu Bot — Live Training Status</title>
+<style>
+:root{
+  --bg:#0b0f17;--card:#131a26;--card2:#182233;--border:#233048;
+  --text:#e6edf7;--muted:#8fa3bf;--accent:#38bdf8;--green:#34d399;--amber:#fbbf24;--red:#f87171;--purple:#a78bfa;
+}
+*{box-sizing:border-box}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}
+.wrap{max-width:1100px;margin:0 auto;padding:18px 14px 48px}
+header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px}
+h1{font-size:1.35rem;margin:0;display:flex;align-items:center;gap:10px}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 10px var(--green);display:inline-block}
+.dot.off{background:var(--red);box-shadow:0 0 10px var(--red)}
+.sub{color:var(--muted);font-size:.85rem}
+.tabs{display:flex;gap:8px;flex-wrap:wrap}
+.tab{background:var(--card);border:1px solid var(--border);color:var(--muted);padding:7px 13px;border-radius:9px;cursor:pointer;font-size:.86rem;font-weight:600}
+.tab.active{background:#1b2940;border-color:var(--accent);color:var(--text)}
+.hero{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px}
+.label{color:var(--muted);font-size:.76rem;text-transform:uppercase;letter-spacing:.05em;margin-bottom:4px}
+.big{font-size:1.75rem;font-weight:700;letter-spacing:-.02em}
+.meta{color:var(--muted);font-size:.84rem;margin-top:4px}
+.pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.75rem;font-weight:600;border:1px solid var(--border);background:var(--card2)}
+.pill.ok{color:var(--green);border-color:#1e4d3d;background:#102a23}
+.pill.warn{color:var(--amber);border-color:#533d12;background:#2a200d}
+.pill.bad{color:var(--red);border-color:#5c1f24;background:#2c1215}
+.bar-bg{height:9px;background:#1c273b;border-radius:999px;overflow:hidden;margin:8px 0}
+.bar-fg{height:100%;background:linear-gradient(90deg,var(--accent),var(--green));transition:width .4s}
+.kv{display:grid;grid-template-columns:1fr auto;gap:6px 12px;font-size:.88rem;margin-top:8px}
+.kv div:nth-child(odd){color:var(--muted)}
+.kv div:nth-child(even){font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.chart-box{width:100%;overflow-x:auto}
+svg.chart{width:100%;height:auto;display:block}
+table{width:100%;border-collapse:collapse;font-size:.84rem;margin-top:10px;font-variant-numeric:tabular-nums}
+th,td{padding:7px 8px;border-bottom:1px solid var(--border);text-align:right}
+th:first-child,td:first-child{text-align:left}
+th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
+.hidden{display:none}
+.pos{color:var(--green)}.neg{color:var(--red)}
+@media(max-width:600px){.big{font-size:1.45rem}table{font-size:.78rem}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1><span id="liveDot" class="dot"></span> Fleu Bot — Nexto Fine-Tune</h1>
+      <div class="sub" id="updatedLine">Loading live status...</div>
+    </div>
+    <div class="tabs">
+      <button class="tab active" id="tabFleu" onclick="showTab('fleu')">Fleu Bot (Live)</button>
+      <button class="tab" id="tabFree" onclick="showTab('free')">Wall Freestyle (Paused)</button>
+    </div>
+  </header>
+
+  <div id="viewFleu">
+    <div class="hero">
+      <div class="card">
+        <div class="label">Game Time Simulated</div>
+        <div class="big" id="simHours">—</div>
+        <div class="meta" id="simDays">—</div>
+      </div>
+      <div class="card">
+        <div class="label">Total Games Played</div>
+        <div class="big" id="gamesPlayed">—</div>
+        <div class="meta" id="gamesSplit">—</div>
+      </div>
+      <div class="card">
+        <div class="label">Record vs Original Nexto</div>
+        <div class="big" id="nextoRecord">—</div>
+        <div class="meta" id="nextoDetail">—</div>
+      </div>
+      <div class="card">
+        <div class="label">Steps &amp; Throughput</div>
+        <div class="big" id="stepsBig">—</div>
+        <div class="meta" id="spsMeta">—</div>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
+        <div>
+          <div class="label">Win % vs Original Nexto Over Training Steps</div>
+          <div class="meta" id="evalSchedMeta">20 × 60s head-to-head matches vs frozen original Nexto (with 95% Wilson range)</div>
+        </div>
+        <span class="pill" id="bestEvalPill">Waiting for first eval</span>
+      </div>
+      <div class="chart-box" id="winChart" style="margin-top:10px"></div>
+      <div style="overflow-x:auto" id="evalTableWrap"></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="label">Training Phase &amp; Stability</div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px">
+          <strong id="phaseName">—</strong>
+          <span class="pill ok" id="healthPill">Healthy</span>
+        </div>
+        <div class="bar-bg"><div class="bar-fg" id="warmupBar" style="width:0%"></div></div>
+        <div class="meta" id="warmupNote">—</div>
+        <div class="kv" id="trainKv"></div>
+      </div>
+
+      <div class="card">
+        <div class="label">Hardware, Milestones &amp; Rental Spend</div>
+        <div class="kv" id="sysKv"></div>
+        <div class="label" style="margin-top:14px">Archived 200M Milestones</div>
+        <div class="meta" id="milestonesBox">None yet (first at 200M steps)</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="viewFree" class="hidden">
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+        <strong style="font-size:1.05rem">Wall Freestyle Bot (Paused)</strong>
+        <span class="pill warn">Paused cleanly for Fleu Bot</span>
+      </div>
+      <div class="meta" style="margin-top:6px">All checkpoints, logs, and milestone archives remain saved on the rental so this run can resume anytime.</div>
+      <div class="kv" id="freeKv" style="margin-top:12px"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+let activeTab = 'fleu';
+function showTab(t){
+  activeTab = t;
+  document.getElementById('viewFleu').classList.toggle('hidden', t !== 'fleu');
+  document.getElementById('viewFree').classList.toggle('hidden', t !== 'free');
+  document.getElementById('tabFleu').classList.toggle('active', t === 'fleu');
+  document.getElementById('tabFree').classList.toggle('active', t === 'free');
+}
+function fmtNum(n){return n==null?'—':Number(n).toLocaleString();}
+function fmtSteps(n){
+  if(n==null) return '—';
+  if(n>=1e9) return (n/1e9).toFixed(3)+'B';
+  if(n>=1e6) return (n/1e6).toFixed(1)+'M';
+  if(n>=1e3) return (n/1e3).toFixed(1)+'k';
+  return String(n);
+}
+function fmtPct(v){return v==null?'—':(v*100).toFixed(1)+'%';}
+function fmtSci(v){
+  if(v==null) return '—';
+  if(v===0) return '0 (frozen)';
+  return Number(v).toExponential(2);
+}
+
+function renderWinChart(evals){
+  const box = document.getElementById('winChart');
+  if(!evals || !evals.length){
+    box.innerHTML = '<div class="meta" style="padding:18px 0;text-align:center">First 20-game eval vs original Nexto runs automatically as soon as the first 10M checkpoint saves (~1–2 min from start).</div>';
+    document.getElementById('evalTableWrap').innerHTML = '';
+    return;
+  }
+  const W=760, H=230, padL=48, padR=20, padT=18, padB=32;
+  const plotW = W-padL-padR, plotH = H-padT-padB;
+  const xs = evals.map(e=>e.steps);
+  const minX = Math.min(...xs), maxX = Math.max(...xs, minX + 100000000);
+  const xPos = s => padL + ((s - minX) / Math.max(1, maxX - minX)) * plotW;
+  const yPos = p => padT + (1 - Math.max(0, Math.min(1, p))) * plotH;
+
+  let svg = `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="Win percentage vs Nexto">`;
+  // Grid lines 0, 25, 50, 75, 100
+  [0,0.25,0.5,0.75,1].forEach(p=>{
+    const y = yPos(p);
+    const is50 = p===0.5;
+    svg += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="${is50?'#fbbf24':'#233048'}" stroke-dasharray="${is50?'5,4':''}" stroke-width="${is50?1.4:1}"/>`;
+    svg += `<text x="${padL-8}" y="${y+4}" text-anchor="end" fill="${is50?'#fbbf24':'#8fa3bf'}" font-size="11">${Math.round(p*100)}%</text>`;
+  });
+  svg += `<text x="${W-padR}" y="${yPos(0.5)-5}" text-anchor="end" fill="#fbbf24" font-size="10">50% (Original Nexto)</text>`;
+
+  // Shaded 95% CI band if >=2 points
+  if(evals.length >= 2){
+    const topPts = evals.map(e=>`${xPos(e.steps).toFixed(1)},${yPos(e.ci95_high).toFixed(1)}`).join(' ');
+    const botPts = [...evals].reverse().map(e=>`${xPos(e.steps).toFixed(1)},${yPos(e.ci95_low).toFixed(1)}`).join(' ');
+    svg += `<polygon points="${topPts} ${botPts}" fill="rgba(56,189,248,0.14)"/>`;
+    const linePts = evals.map(e=>`${xPos(e.steps).toFixed(1)},${yPos(e.win_rate).toFixed(1)}`).join(' ');
+    svg += `<polyline fill="none" stroke="#38bdf8" stroke-width="2.4" points="${linePts}"/>`;
+  }
+
+  // Whiskers + dots + x labels
+  evals.forEach((e,i)=>{
+    const x = xPos(e.steps), y = yPos(e.win_rate);
+    const yLo = yPos(e.ci95_low), yHi = yPos(e.ci95_high);
+    svg += `<line x1="${x}" y1="${yHi}" x2="${x}" y2="${yLo}" stroke="#38bdf8" stroke-width="1.6" opacity="0.75"/>`;
+    svg += `<line x1="${x-4}" y1="${yHi}" x2="${x+4}" y2="${yHi}" stroke="#38bdf8" stroke-width="1.4" opacity="0.75"/>`;
+    svg += `<line x1="${x-4}" y1="${yLo}" x2="${x+4}" y2="${yLo}" stroke="#38bdf8" stroke-width="1.4" opacity="0.75"/>`;
+    svg += `<circle cx="${x}" cy="${y}" r="4.5" fill="${e.win_rate>=0.5?'#34d399':'#38bdf8'}" stroke="#0b0f17" stroke-width="1.5"><title>${fmtSteps(e.steps)}: ${(e.win_rate*100).toFixed(1)}% (${e.wins}-${e.losses}-${e.draws}, GD ${e.goal_diff>=0?'+':''}${e.goal_diff})</title></circle>`;
+    if(evals.length <= 8 || i===0 || i===evals.length-1 || i % Math.ceil(evals.length/6)===0){
+      svg += `<text x="${x}" y="${H-10}" text-anchor="middle" fill="#8fa3bf" font-size="11">${fmtSteps(e.steps)}</text>`;
+    }
+  });
+  svg += '</svg>';
+  box.innerHTML = svg;
+
+  // Table (most recent first)
+  const rows = [...evals].reverse().slice(0, 12).map(e=>{
+    const gd = e.goal_diff;
+    const gdCls = gd > 0 ? 'pos' : (gd < 0 ? 'neg' : '');
+    return `<tr>
+      <td>${fmtSteps(e.steps)}</td>
+      <td>${e.wins}–${e.losses}–${e.draws}</td>
+      <td><strong>${(e.win_rate*100).toFixed(1)}%</strong></td>
+      <td>${(e.ci95_low*100).toFixed(0)}%–${(e.ci95_high*100).toFixed(0)}%</td>
+      <td class="${gdCls}">${gd>=0?'+':''}${gd} (${e.goals_us}–${e.goals_nexto})</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('evalTableWrap').innerHTML = `<table>
+    <thead><tr><th>Steps</th><th>W–L–D</th><th>Win %</th><th>95% Range</th><th>Goal Diff (GF–GA)</th></tr></thead>
+    <tbody>${rows}</tbody>
+  </table>`;
+}
+
+async function refresh(){
+  try{
+    const r = await fetch('/api/status', {cache:'no-store'});
+    if(!r.ok) return;
+    const d = await r.json();
+    const f = d.fleubot, s = d.system, ren = d.rental, fp = d.freestyle_paused;
+
+    document.getElementById('liveDot').classList.toggle('off', !f.running);
+    document.getElementById('updatedLine').textContent = `Updated ${d.updated_et} · Auto-refresh 5s · ${f.running?'Training live':'Trainer stopped'}`;
+
+    // Hero cards
+    document.getElementById('simHours').textContent = `${fmtNum(f.sim_hours.toFixed(1))} hrs`;
+    document.getElementById('simDays').textContent = `${f.sim_days.toFixed(2)} days of 1v1 game time (${fmtSteps(f.physics_ticks)} ticks)`;
+
+    document.getElementById('gamesPlayed').textContent = fmtNum(f.games_played);
+    document.getElementById('gamesSplit').textContent = `${fmtNum(f.games_1v1)} 1v1 kickoffs · ${fmtNum(f.games_drills)} drills · ${f.goals_per_game!=null?f.goals_per_game.toFixed(2):'—'} goals/game`;
+
+    if(f.latest_eval){
+      const e = f.latest_eval;
+      document.getElementById('nextoRecord').textContent = `${e.wins}–${e.losses}–${e.draws} (${(e.win_rate*100).toFixed(1)}%)`;
+      const gd = e.goal_diff >= 0 ? '+'+e.goal_diff : String(e.goal_diff);
+      document.getElementById('nextoDetail').textContent = `95% range: ${(e.ci95_low*100).toFixed(0)}%–${(e.ci95_high*100).toFixed(0)}% · GD ${gd} (${e.goals_us}–${e.goals_nexto}) @ ${fmtSteps(e.steps)}`;
+      const b = f.best_eval;
+      const pill = document.getElementById('bestEvalPill');
+      pill.textContent = `Best: ${(b.win_rate*100).toFixed(1)}% (${b.wins}–${b.losses}–${b.draws}) @ ${fmtSteps(b.steps)}`;
+      pill.className = 'pill ' + (b.win_rate >= 0.5 ? 'ok' : 'warn');
+    } else {
+      document.getElementById('nextoRecord').textContent = 'Pending';
+      document.getElementById('nextoDetail').textContent = 'First 20-game eval runs at 10M checkpoint';
+    }
+
+    document.getElementById('stepsBig').textContent = fmtSteps(f.steps);
+    document.getElementById('spsMeta').textContent = `${f.sps?fmtNum(Math.round(f.sps)):'—'} steps/s overall · ${f.collection_sps?fmtNum(Math.round(f.collection_sps)):'—'} collect`;
+
+    renderWinChart(f.nexto_evals);
+
+    // Phase & health
+    document.getElementById('phaseName').textContent = f.phase;
+    document.getElementById('warmupBar').style.width = f.warmup_pct + '%';
+    document.getElementById('warmupNote').textContent = f.in_warmup
+      ? `Critic warmup: ${fmtSteps(f.steps)} / ${fmtSteps(f.warmup_target)} (${f.warmup_pct}%) — Nexto policy frozen while critic learns value function`
+      : `Critic warmup complete (100M) — policy unfreezed with conservative LR & KL guard`;
+
+    const hp = document.getElementById('healthPill');
+    const lm = f.log_metrics || {};
+    if(lm.nan_detected){ hp.textContent='NaN Detected'; hp.className='pill bad'; }
+    else if(!f.running){ hp.textContent='Stopped'; hp.className='pill bad'; }
+    else { hp.textContent='Healthy (No NaNs)'; hp.className='pill ok'; }
+
+    document.getElementById('trainKv').innerHTML = [
+      ['Reward Objective', f.reward_mode],
+      ['Opponent Mix', f.opponent_mix],
+      ['Policy LR / Critic LR', `${fmtSci(f.policy_lr)} / ${fmtSci(f.critic_lr)}`],
+      ['Clip Range / Target KL', `${f.clip_range} / ${f.target_kl}`],
+      ['Avg Step Reward', lm.avg_step_reward!=null?lm.avg_step_reward.toFixed(5):'—'],
+      ['Policy Entropy', lm.policy_entropy!=null?lm.policy_entropy.toFixed(4):'—'],
+      ['KL Divergence / Clip', `${lm.kl_divergence!=null?lm.kl_divergence.toFixed(5):'—'} / ${lm.clip_fraction!=null?(lm.clip_fraction*100).toFixed(1)+'%':'—'}`],
+      ['Policy / Critic Update', `${lm.policy_update_mag!=null?lm.policy_update_mag.toFixed(4):'—'} / ${lm.critic_update_mag!=null?lm.critic_update_mag.toFixed(4):'—'}`],
+      ['Latest Checkpoint', f.latest_checkpoint?fmtSteps(f.latest_checkpoint):'Saving at 10M'],
+    ].map(([k,v])=>`<div>${k}</div><div>${v}</div>`).join('');
+
+    // Hardware & spend
+    document.getElementById('sysKv').innerHTML = [
+      ['GPU / VRAM / Temp', s.gpu_util!=null?`${s.gpu_util}% · ${(s.vram_used_mb/1024).toFixed(1)}/${(s.vram_total_mb/1024).toFixed(0)} GB · ${s.gpu_temp_c}°C`:'—'],
+      ['RAM Used', s.ram_used_gb!=null?`${s.ram_used_gb} / ${s.ram_total_gb} GB`:'—'],
+      ['Disk Free', s.disk_free_gb!=null?`${s.disk_free_gb} GB free of ${s.disk_total_gb} GB (${s.disk_pct}% used)`:'—'],
+      ['Eval &amp; Milestone Loops', `Eval: ${f.eval_loop_running?'ON':'OFF'} · Archiver: ${f.milestones_running?'ON':'OFF'}`],
+      ['Fleu Bot Run Spend', `$${ren.run_spend.toFixed(2)} (${ren.run_hours.toFixed(2)} hrs @ $${ren.rate_per_hr}/hr)`],
+      ['Total Rental Spend', `$${ren.total_spend.toFixed(2)} (${ren.total_hours.toFixed(1)} hrs)`],
+    ].map(([k,v])=>`<div>${k}</div><div>${v}</div>`).join('');
+
+    document.getElementById('milestonesBox').textContent = (f.milestones && f.milestones.length)
+      ? f.milestones.map(m => fmtSteps(m)).join(' · ')
+      : 'None yet (auto-archived every 200M steps)';
+
+    // Paused freestyle tab
+    document.getElementById('freeKv').innerHTML = [
+      ['Paused Checkpoint', fp.paused_checkpoint ? fmtNum(fp.paused_checkpoint) : '—'],
+      ['Total Steps', fmtSteps(fp.steps)],
+      ['Game Time Simulated (1v0)', `${fmtNum(fp.sim_hours)} hrs (${fp.sim_days} days)`],
+      ['Curriculum Stage', 'Stage ' + (fp.stage || '—')],
+      ['Air Touches / Attempt', fp.air_touches_per_ep!=null?fp.air_touches_per_ep.toFixed(2):'—'],
+      ['Avg / Max Air Dribble Chain', `${fp.avg_air_dribble_chain!=null?fp.avg_air_dribble_chain.toFixed(2):'—'} / ${fp.max_air_dribble_chain||'—'}`],
+      ['Last Speed', fp.steps_per_sec_last?fmtNum(Math.round(fp.steps_per_sec_last))+' steps/s':'—'],
+    ].map(([k,v])=>`<div>${k}</div><div>${v}</div>`).join('');
+  }catch(e){}
+}
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

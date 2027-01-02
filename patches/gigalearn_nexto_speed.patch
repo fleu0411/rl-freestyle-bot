@@ -1,0 +1,431 @@
+diff --git a/GigaLearnCPP/RLGymCPP/src/RLGymCPP/CommonValues.h b/GigaLearnCPP/RLGymCPP/src/RLGymCPP/CommonValues.h
+index 7482411..9917ad5 100644
+--- a/GigaLearnCPP/RLGymCPP/src/RLGymCPP/CommonValues.h
++++ b/GigaLearnCPP/RLGymCPP/src/RLGymCPP/CommonValues.h
+@@ -1,5 +1,5 @@
+ #pragma once
+-#include "../Framework.h"
++#include "Framework.h"
+ 
+ namespace RLGC {
+ 	// https://github.com/AechPro/rocket-league-gym-sim/blob/main/rlgym_sim/utils/common_values.py
+diff --git a/GigaLearnCPP/RLGymCPP/src/RLGymCPP/EnvSet/EnvSet.h b/GigaLearnCPP/RLGymCPP/src/RLGymCPP/EnvSet/EnvSet.h
+index ea1d96e..bae3a9f 100644
+--- a/GigaLearnCPP/RLGymCPP/src/RLGymCPP/EnvSet/EnvSet.h
++++ b/GigaLearnCPP/RLGymCPP/src/RLGymCPP/EnvSet/EnvSet.h
+@@ -3,7 +3,7 @@
+ #include "../BasicTypes/Action.h"
+ #include "../TerminalConditions/TerminalCondition.h"
+ #include "../Rewards/Reward.h"
+-#include "../OBSBuilders/OBSBuilder.h"
++#include "../ObsBuilders/ObsBuilder.h"
+ #include "../ActionParsers/ActionParser.h"
+ #include "../StateSetters/StateSetter.h"
+ #include "../ThreadPool.h"
+diff --git a/GigaLearnCPP/RLGymCPP/src/RLGymCPP/ThreadPool.h b/GigaLearnCPP/RLGymCPP/src/RLGymCPP/ThreadPool.h
+index ed5dae8..fd4602f 100644
+--- a/GigaLearnCPP/RLGymCPP/src/RLGymCPP/ThreadPool.h
++++ b/GigaLearnCPP/RLGymCPP/src/RLGymCPP/ThreadPool.h
+@@ -25,9 +25,23 @@ namespace RLGC {
+ 		}
+ 
+ 		void StartBatchedJobs(std::function<void(int)> func, int num, bool async) {
+-
+-			for (int i = 0; i < num; i++)
+-				StartJobAsync(func, i);
++			// Submit one job per worker thread, each handling a contiguous range of
++			// indices, instead of one job per index. Same work, far less enqueue overhead.
++			int workers = std::max(1, GetNumThreads());
++			int chunks = std::min(num, workers);
++			if (chunks <= 1) {
++				for (int i = 0; i < num; i++)
++					func(i);
++				return;
++			}
++			for (int c = 0; c < chunks; c++) {
++				int begin = (int)((int64_t)num * c / chunks);
++				int end = (int)((int64_t)num * (c + 1) / chunks);
++				StartJobAsync([func, begin, end]() {
++					for (int i = begin; i < end; i++)
++						func(i);
++				});
++			}
+ 
+ 			if (!async)
+ 				WaitUntilDone();
+diff --git a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
+index 1d8f89f..8402c88 100644
+--- a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
++++ b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "PPOLearner.h"
+ 
+ #include <torch/nn/utils/convert_parameters.h>
+@@ -36,6 +37,8 @@ GGL::PPOLearner::PPOLearner(int obsSize, int numActions, PPOLearnerConfig _confi
+ 	}
+ }
+ 
++GGL::PPOLearner::CustomModelFactoryFn GGL::PPOLearner::customModelFactory = nullptr;
++
+ void GGL::PPOLearner::MakeModels(
+ 	bool makeCritic,
+ 	int obsSize, int numActions, 
+@@ -43,6 +46,9 @@ void GGL::PPOLearner::MakeModels(
+ 	torch::Device device, 
+ 	ModelSet& outModels) {
+ 
++	if (customModelFactory && customModelFactory(makeCritic, obsSize, numActions, sharedHeadConfig, policyConfig, criticConfig, device, outModels))
++		return;
++
+ 	ModelConfig fullPolicyConfig = policyConfig;
+ 	fullPolicyConfig.numInputs = obsSize;
+ 	fullPolicyConfig.numOutputs = numActions;
+@@ -154,6 +160,35 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
+ 		avgRatio,
+ 		avgClip;
+ 
++	const bool deferMetrics = []() {
++		const char* v = std::getenv("GGL_DEFER_PPO_METRICS");
++		return v && std::string(v) == "1";
++	}();
++	struct DeferredMetric {
++		MutAvgTracker* avg;
++		torch::Tensor value;
++	};
++	std::vector<DeferredMetric> deferred;
++	auto recordMetric = [&](MutAvgTracker& avg, const torch::Tensor& value) {
++		if (deferMetrics) {
++			deferred.push_back({&avg, value.detach().reshape({1})});
++		} else {
++			avg += value.detach().cpu().item<float>();
++		}
++	};
++	auto flushDeferred = [&]() {
++		if (deferMetrics && !deferred.empty()) {
++			std::vector<torch::Tensor> values;
++			values.reserve(deferred.size());
++			for (auto& d : deferred) values.push_back(d.value.to(torch::kFloat32));
++			auto all = torch::cat(values).cpu();
++			const float* ptr = all.data_ptr<float>();
++			for (size_t i = 0; i < deferred.size(); ++i)
++				*deferred[i].avg += ptr[i];
++			deferred.clear();
++		}
++	};
++
+ 	// Save parameters first
+ 	auto policyBefore = models["policy"]->CopyParams();
+ 	auto criticBefore = models["critic"]->CopyParams();
+@@ -197,15 +232,16 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
+ 						probs = InferPolicyProbsFromModels(models, obs, actionMasks, config.policyTemperature, false);
+ 						logProbs = probs.log().gather(-1, acts.unsqueeze(-1));
+ 						entropy = ComputeEntropy(probs, actionMasks, config.maskEntropy);
+-						curEntropy = entropy.detach().cpu().item<float>();
+-						avgEntropy += curEntropy;
++						curEntropy = deferMetrics ? 0.f : entropy.detach().cpu().item<float>();
++						if (deferMetrics) recordMetric(avgEntropy, entropy);
++						else avgEntropy += curEntropy;
+ 					}
+ 
+ 					logProbs = logProbs.view_as(oldProbs);
+ 
+ 					// Compute PPO loss
+ 					ratio = exp(logProbs - oldProbs);
+-					avgRatio += ratio.mean().detach().cpu().item<float>();
++					recordMetric(avgRatio, ratio.mean());
+ 					clipped = clamp(
+ 						ratio, 1 - config.clipRange, 1 + config.clipRange
+ 					);
+@@ -214,10 +250,14 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
+ 					policyLoss = -min(
+ 						ratio * advantages, clipped * advantages
+ 					).mean();
+-					float curPolicyLoss = policyLoss.detach().cpu().item<float>();
+-					avgPolicyLoss += curPolicyLoss;
+-
+-					avgRelEntropyLoss += (curEntropy * config.entropyScale) / curPolicyLoss;
++					if (deferMetrics) {
++						recordMetric(avgPolicyLoss, policyLoss);
++						recordMetric(avgRelEntropyLoss, (entropy.detach() * config.entropyScale) / policyLoss.detach());
++					} else {
++						float curPolicyLoss = policyLoss.detach().cpu().item<float>();
++						avgPolicyLoss += curPolicyLoss;
++						avgRelEntropyLoss += (curEntropy * config.entropyScale) / curPolicyLoss;
++					}
+ 
+ 					ppoLoss = (policyLoss - entropy * config.entropyScale) * batchSizeRatio;
+ 
+@@ -242,7 +282,7 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
+ 					// Compute value loss
+ 					vals = vals.view_as(targetValues);
+ 					criticLoss = mseLoss(vals, targetValues) * batchSizeRatio;
+-					avgCriticLoss += criticLoss.detach().cpu().item<float>();
++					recordMetric(avgCriticLoss, criticLoss);
+ 				}
+ 
+ 				if (trainPolicy) {
+@@ -252,10 +292,10 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
+ 
+ 						auto logRatio = logProbs - oldProbs;
+ 						auto klTensor = (exp(logRatio) - 1) - logRatio;
+-						avgDivergence += klTensor.mean().detach().cpu().item<float>();
++						recordMetric(avgDivergence, klTensor.mean());
+ 
+ 						auto clipFraction = mean((abs(ratio - 1) > config.clipRange).to(kFloat));
+-						avgClip += clipFraction.cpu().item<float>();
++						recordMetric(avgClip, clipFraction);
+ 					}
+ 				}
+ 
+@@ -282,16 +322,23 @@ void GGL::PPOLearner::Learn(ExperienceBuffer& experience, Report& report, bool i
+ 				}
+ 			}
+ 
+-			if (trainPolicy)
++			if (trainPolicy) {
+ 				nn::utils::clip_grad_norm_(models["policy"]->parameters(), 0.5f);
+-			if (trainCritic)
++				models["policy"]->StepOptim();
++			}
++			if (trainCritic) {
+ 				nn::utils::clip_grad_norm_(models["critic"]->parameters(), 0.5f);
+-
+-			if (trainSharedHead)
++				models["critic"]->StepOptim();
++			}
++			if (trainSharedHead) {
+ 				nn::utils::clip_grad_norm_(models["shared_head"]->parameters(), 0.5f);
+-
+-			models.StepOptims();
++				models["shared_head"]->StepOptim();
++			}
+ 		}
++
++		flushDeferred();
++		if (trainPolicy && config.targetKL > 0.0f && avgDivergence.Get() > config.targetKL)
++			break;
+ 	}
+ 
+ 	// Compute magnitude of updates made to the policy and value estimator
+diff --git a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.h b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.h
+index 25d5a37..5e9c997 100644
+--- a/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.h
++++ b/GigaLearnCPP/src/private/GigaLearnCPP/PPO/PPOLearner.h
+@@ -29,6 +29,15 @@ namespace GGL {
+ 			PPOLearnerConfig config, torch::Device device
+ 		);
+ 
++		using CustomModelFactoryFn = std::function<bool(
++			bool makeCritic,
++			int obsSize, int numActions,
++			PartialModelConfig sharedHeadConfig, PartialModelConfig policyConfig, PartialModelConfig criticConfig,
++			torch::Device device,
++			ModelSet& outModels
++		)>;
++		static CustomModelFactoryFn customModelFactory;
++
+ 		static void MakeModels(
+ 			bool makeCritic, 
+ 			int obsSize, int numActions, 
+diff --git a/GigaLearnCPP/src/private/GigaLearnCPP/Util/Models.h b/GigaLearnCPP/src/private/GigaLearnCPP/Util/Models.h
+index 644d2ca..586e2eb 100644
+--- a/GigaLearnCPP/src/private/GigaLearnCPP/Util/Models.h
++++ b/GigaLearnCPP/src/private/GigaLearnCPP/Util/Models.h
+@@ -127,7 +127,7 @@ namespace GGL {
+ 		virtual torch::Tensor CopyParams() const;
+ 
+ 		// NOTE: Resets parameters
+-		Model* MakeEmptyClone() {
++		virtual Model* MakeEmptyClone() {
+ 			return new Model(modelName, config, device);
+ 		}
+ 
+@@ -190,7 +190,7 @@ namespace GGL {
+ 				model->Load(folder, allowNotExist, loadOptims);
+ 		}
+ 
+-		class ModelIterator : public std::iterator<std::forward_iterator_tag, typename Model*> {
++		class ModelIterator : public std::iterator<std::forward_iterator_tag, Model*> {
+ 		public:
+ 			using MapItr = std::map<std::string, Model*>::iterator;
+ 			MapItr _mapItr;
+@@ -202,7 +202,7 @@ namespace GGL {
+ 			bool operator==(const ModelIterator& other) const { return _mapItr == other._mapItr; }
+ 			bool operator!=(const ModelIterator& other) const { return _mapItr != other._mapItr; }
+ 
+-			typename Model*& operator*() const { return _mapItr->second; }
++			Model*& operator*() const { return _mapItr->second; }
+ 		};
+ 
+ 		ModelIterator begin() {
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+index 3403450..c35cbf3 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.cpp
+@@ -143,6 +143,19 @@ GGL::Learner::Learner(EnvCreateFn envCreateFn, LearnerConfig config, StepCallbac
+ 		versionMgr->LoadVersions(models, totalTimesteps);
+ 	}
+ 
++	// Optional frozen external opponent (e.g. the original Nexto) loaded from FROZEN_OPPONENT_DIR.
++	// Used as the opponent in FROZEN_OPPONENT_CHANCE of games (env vars), independent of old versions.
++	if (!config.renderMode) {
++		const char* frozenDir = std::getenv("FROZEN_OPPONENT_DIR");
++		const char* frozenChanceStr = std::getenv("FROZEN_OPPONENT_CHANCE");
++		if (frozenDir && std::filesystem::exists(std::filesystem::path(frozenDir) / "POLICY.lt")) {
++			frozenOpponent = new PolicyVersion{ 0, ppo->GetPolicyModels().CloneAll() };
++			frozenOpponent->models.Load(frozenDir, true, false); // exported Nexto baseline has POLICY.lt only
++			frozenOpponentChance = frozenChanceStr ? std::stof(frozenChanceStr) : 0.25f;
++			RG_LOG("Frozen opponent loaded from " << frozenDir << " (chance " << frozenOpponentChance << ")");
++		}
++	}
++
+ 	if (config.sendMetrics && !config.renderMode) {
+ 		if (!runID.empty())
+ 			RG_LOG("\tRun ID: " << runID);
+@@ -521,18 +534,28 @@ void GGL::Learner::Start() {
+ 			for (int i = 0; i < numPlayers; i++)
+ 				newPlayerIndices.push_back(i);
+ 
+-			if (config.trainAgainstOldVersions) {
+-				RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
+-				bool shouldTrainAgainstOld =
+-					(RocketSim::Math::RandFloat() < config.trainAgainstOldChance)
+-					&& !versionMgr->versions.empty()
+-					&& !render;
++			{
++				const float oppRoll = RocketSim::Math::RandFloat();
++				const bool frozenPossible = frozenOpponent != NULL && !render;
++				bool shouldTrainAgainstFrozen = frozenPossible && oppRoll < frozenOpponentChance;
++				bool shouldTrainAgainstOld = false;
++				if (!shouldTrainAgainstFrozen && config.trainAgainstOldVersions) {
++					RG_ASSERT(config.trainAgainstOldChance >= 0 && config.trainAgainstOldChance <= 1);
++					shouldTrainAgainstOld =
++						(oppRoll < (frozenPossible ? frozenOpponentChance : 0.0f) + config.trainAgainstOldChance)
++						&& !versionMgr->versions.empty()
++						&& !render;
++				}
+ 
+-				if (shouldTrainAgainstOld) {
+-					// Set up training against old versions
++				if (shouldTrainAgainstFrozen || shouldTrainAgainstOld) {
++					// Set up training against old versions or the frozen external opponent
+ 
+-					int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
+-					oldVersion = &versionMgr->versions[oldVersionIdx];
++					if (shouldTrainAgainstFrozen) {
++						oldVersion = frozenOpponent;
++					} else {
++						int oldVersionIdx = RocketSim::Math::RandInt(0, versionMgr->versions.size());
++						oldVersion = &versionMgr->versions[oldVersionIdx];
++					}
+ 
+ 					Team oldVersionTeam = Team(RocketSim::Math::RandInt(0, 2)); 
+ 					
+@@ -608,9 +631,13 @@ void GGL::Learner::Start() {
+ 						torch::Tensor tActionMasks = DIMLIST2_TO_TENSOR<uint8_t>(envSet->state.actionMasks);
+ 
+ 						if (!render) {
++							const auto& obsRows = envSet->state.obs;
++							const auto& maskRows = envSet->state.actionMasks;
+ 							for (int newPlayerIdx : newPlayerIndices) {
+-								trajectories[newPlayerIdx].states += envSet->state.obs.GetRow(newPlayerIdx);
+-								trajectories[newPlayerIdx].actionMasks += envSet->state.actionMasks.GetRow(newPlayerIdx);
++								auto obsBegin = obsRows.data.begin() + (size_t)newPlayerIdx * obsRows.size[1];
++								auto maskBegin = maskRows.data.begin() + (size_t)newPlayerIdx * maskRows.size[1];
++								trajectories[newPlayerIdx].states.insert(trajectories[newPlayerIdx].states.end(), obsBegin, obsBegin + obsRows.size[1]);
++								trajectories[newPlayerIdx].actionMasks.insert(trajectories[newPlayerIdx].actionMasks.end(), maskBegin, maskBegin + maskRows.size[1]);
+ 							}
+ 						}
+ 
+@@ -713,7 +740,9 @@ void GGL::Learner::Start() {
+ 
+ 								if (terminalType == RLGC::TerminalType::TRUNCATED) {
+ 									// Truncation requires an additional next state for the critic
+-									traj.nextStates += envSet->state.obs.GetRow(newPlayerIdx);
++									const auto& rows = envSet->state.obs;
++									auto begin = rows.data.begin() + (size_t)newPlayerIdx * rows.size[1];
++									traj.nextStates.insert(traj.nextStates.end(), begin, begin + rows.size[1]);
+ 								}
+ 
+ 								combinedTraj.Append(traj);
+@@ -813,9 +842,13 @@ void GGL::Learner::Start() {
+ 					experience.data.targetValues = tTargetVals;
+ 				}
+ 
+-				// Free CUDA cache
++				// Free CUDA cache (skip when GGL_KEEP_CUDA_CACHE=1)
+ #ifdef RG_CUDA_SUPPORT
+-				if (ppo->device.is_cuda())
++				static const bool keepCudaCache = []() {
++					const char* v = std::getenv("GGL_KEEP_CUDA_CACHE");
++					return v && std::string(v) == "1";
++				}();
++				if (ppo->device.is_cuda() && !keepCudaCache)
+ 					c10::cuda::CUDACachingAllocator::emptyCache();
+ #endif
+ 
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
+index c4ebe7c..2ce0e2d 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Learner.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "../../private/GigaLearnCPP/PolicyVersionManager.h"
+ 
+ #include <RLGymCPP/EnvSet/EnvSet.h>
+ #include "Util/MetricSender.h"
+@@ -19,6 +20,8 @@ namespace GGL {
+ 
+ 		class PPOLearner* ppo;
+ 		class PolicyVersionManager* versionMgr;
++		PolicyVersion* frozenOpponent = NULL;
++		float frozenOpponentChance = 0.0f;
+ 
+ 		RLGC::EnvCreateFn envCreateFn;
+ 		MetricSender* metricSender;
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/PPO/PPOLearnerConfig.h b/GigaLearnCPP/src/public/GigaLearnCPP/PPO/PPOLearnerConfig.h
+index f9bfa47..b80d220 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/PPO/PPOLearnerConfig.h
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/PPO/PPOLearnerConfig.h
+@@ -44,6 +44,7 @@ namespace GGL {
+ 		bool maskEntropy = false; 
+ 
+ 		float clipRange = 0.2f;
++		float targetKL = 0.0f; // Early-stop remaining PPO epochs if mean KL exceeds this (0 = disabled)
+ 		
+ 		// Temperature of the policy's softmax distribution
+ 		float policyTemperature = 1;
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Util/KeyPressDetector.cpp b/GigaLearnCPP/src/public/GigaLearnCPP/Util/KeyPressDetector.cpp
+index 331e38c..c16e665 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Util/KeyPressDetector.cpp
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Util/KeyPressDetector.cpp
+@@ -12,6 +12,7 @@ char GGL::KeyPressDetector::GetPressedChar() {
+ #include <termios.h>
+ 
+ char GGL::KeyPressDetector::GetPressedChar() {
++	if (!isatty(0)) { pause(); return 0; }
+ 	// https://stackoverflow.com/questions/421860/capture-characters-from-standard-input-without-waiting-for-enter-to-be-pressed
+ 	char buf = 0;
+ 	struct termios old = { 0 };
+diff --git a/GigaLearnCPP/src/public/GigaLearnCPP/Util/Timer.h b/GigaLearnCPP/src/public/GigaLearnCPP/Util/Timer.h
+index 6b0d7c2..e2593cf 100644
+--- a/GigaLearnCPP/src/public/GigaLearnCPP/Util/Timer.h
++++ b/GigaLearnCPP/src/public/GigaLearnCPP/Util/Timer.h
+@@ -11,13 +11,13 @@ namespace GGL {
+ 
+ 		// Returns elapsed time in seconds
+ 		double Elapsed() {
+-			auto endTime = std::chrono::high_resolution_clock::now();
++			auto endTime = std::chrono::steady_clock::now();
+ 			std::chrono::duration<double> elapsed = endTime - startTime;
+ 			return elapsed.count();
+ 		}
+ 
+ 		void Reset() {
+-			startTime = std::chrono::high_resolution_clock::now();
++			startTime = std::chrono::steady_clock::now();
+ 		}
+ 	};
+ }
+\ No newline at end of file
