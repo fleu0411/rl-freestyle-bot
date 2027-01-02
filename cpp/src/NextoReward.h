@@ -40,6 +40,7 @@ public:
     float touch_accel_w = 0.5f;
     float flip_reset_w = 10.0f;
     float opponent_punish_w = 1.0f;
+    float concede_w = 0.0f;        // Extra direct penalty for conceding (on top of the zero-sum goal term)
 
     // Small ball-contact-only freestyle bonuses (well below Nexto's core weights)
     float fs_air_dribble_touch_w = 0.25f;
@@ -71,7 +72,36 @@ public:
         const KitConfig& config,
         StatsTracker* statsTracker = nullptr,
         ArenaEpisodeMeta* meta = nullptr
-    ) : cfg(config), stats(statsTracker), arenaMeta(meta), step_dt((float)config.action_repeat / 120.0f) {}
+    ) : cfg(config), stats(statsTracker), arenaMeta(meta), step_dt((float)config.action_repeat / 120.0f) {
+        auto W = [&](const char* k, float cur) { auto it = cfg.nexto_reward.find(k); return it != cfg.nexto_reward.end() ? it->second : cur; };
+        goal_w = W("goal_w", goal_w);
+        concede_w = W("concede_w", concede_w);
+        win_prob_w = W("win_prob_w", win_prob_w);
+        goal_dist_w = W("goal_dist_w", goal_dist_w);
+        goal_speed_bonus_w = W("goal_speed_bonus_w", goal_speed_bonus_w);
+        goal_dist_bonus_w = W("goal_dist_bonus_w", goal_dist_bonus_w);
+        demo_w = W("demo_w", demo_w);
+        dist_w = W("dist_w", dist_w);
+        align_w = W("align_w", align_w);
+        boost_gain_w = W("boost_gain_w", boost_gain_w);
+        boost_lose_w = W("boost_lose_w", boost_lose_w);
+        touch_grass_w = W("touch_grass_w", touch_grass_w);
+        touch_height_w = W("touch_height_w", touch_height_w);
+        touch_accel_w = W("touch_accel_w", touch_accel_w);
+        flip_reset_w = W("flip_reset_w", flip_reset_w);
+        fs_air_dribble_touch_w = W("fs_air_dribble_touch_w", fs_air_dribble_touch_w);
+        fs_reset_followup_touch_w = W("fs_reset_followup_touch_w", fs_reset_followup_touch_w);
+        fs_flick_or_musty_touch_w = W("fs_flick_or_musty_touch_w", fs_flick_or_musty_touch_w);
+        fs_wall_takeoff_touch_w = W("fs_wall_takeoff_touch_w", fs_wall_takeoff_touch_w);
+        std::cout << "[NextoReward] goal_w=" << goal_w << " concede_w=" << concede_w
+                  << " goal_speed_bonus_w=" << goal_speed_bonus_w << " goal_dist_bonus_w=" << goal_dist_bonus_w
+                  << " touch_height_w=" << touch_height_w << " touch_accel_w=" << touch_accel_w
+                  << " flip_reset_w=" << flip_reset_w << " dist_w=" << dist_w << " align_w=" << align_w
+                  << " boost_gain_w=" << boost_gain_w << " boost_lose_w=" << boost_lose_w
+                  << " demo_w=" << demo_w << " win_prob_w=" << win_prob_w << " goal_dist_w=" << goal_dist_w
+                  << " fs_air=" << fs_air_dribble_touch_w << " fs_reset=" << fs_reset_followup_touch_w
+                  << " fs_flick=" << fs_flick_or_musty_touch_w << " fs_wall=" << fs_wall_takeoff_touch_w << std::endl;
+    }
 
     static inline float HeightActivation(float z) {
         return std::cbrt((z - 150.0f) / RLGC::CommonValues::CEILING_Z);
@@ -308,6 +338,7 @@ public:
                     float gSpeed = SafeNorm(prev_ball_vel);
                     rew[i] += goal_w + goal_speed_bonus_w * (gSpeed / RLGC::CommonValues::BALL_MAX_SPEED);
                 } else {
+                    rew[i] -= concede_w;
                     float dBall = SafeNorm(p.pos - bp);
                     rew[i] -= goal_dist_bonus_w * (1.0f - std::exp(-dBall / RLGC::CommonValues::CAR_MAX_SPEED));
                 }

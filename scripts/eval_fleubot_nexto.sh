@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (200 x 180s [3-minute] matches).
 # Runs once on the first checkpoint at/after the 350M reset (baseline check) and then at every 50M boundary.
+# Also runs the automatic eval guard (best checkpoint, rollback after 2 bad evals).
 # STEP=50000000 MATCHES=200 MATCH_SECS=180
 set -u
 cd /root/rl-freestyle-bot-nexto || exit 1
@@ -246,6 +247,168 @@ def publish_pending():
     print(line, flush=True)
     append(DETAILS, line)
 
+
+# ---- Automatic eval guard -------------------------------------------------
+# Keeps a "best" checkpoint by strict win rate (wins / all games). If 2 evals in a row are
+# more than GUARD_MARGIN below max(best, GUARD_CONTROL), roll the live policy back to best
+# (fresh policy Adam, critic kept) and halve policy_lr. Every rollback is logged.
+GUARD_STATE = DATA / "nexto_guard_state.json"
+GUARD_LOG = DATA / "nexto_rollbacks.jsonl"
+GUARD_BEST = ROOT / "checkpoints_fleubot_nexto_guard_best"
+GUARD_PENDING = DATA / "nexto_guard_pending_rollback.json"
+GUARD_CONTROL = 0.44
+GUARD_MARGIN = 0.05
+FORCE_EVAL = DATA / "nexto_eval_force.json"
+CONFIG = CODE / "config_fleubot_nexto.yaml"
+RUN_SCRIPT = ROOT / "run_fleubot_nexto.sh"
+GUARD_BACKUPS = ROOT / "backups"
+
+def load_guard():
+    if GUARD_STATE.exists():
+        try:
+            return json.loads(GUARD_STATE.read_text())
+        except Exception:
+            pass
+    return None
+
+def save_guard(g):
+    tmp = GUARD_STATE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(g, indent=1) + "\n")
+    os.replace(tmp, GUARD_STATE)
+
+def log_guard_event(ev):
+    ev = {"time": now(), **ev}
+    append(GUARD_LOG, json.dumps(ev))
+    log("guard: " + ev.get("event", "") + " " + json.dumps({k: v for k, v in ev.items() if k not in ("time", "event")}))
+
+def copy_ckpt(src, dst):
+    dst = Path(dst)
+    tmp = dst.with_name(dst.name + ".tmp_copy")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    shutil.copytree(src, tmp)
+    if dst.exists():
+        old = dst.with_name(dst.name + ".prev_" + time.strftime("%Y%m%d_%H%M%S", time.gmtime()))
+        os.replace(dst, old)  # never delete: previous best is kept alongside
+    os.replace(tmp, dst)
+
+def latest_ckpt():
+    c = sorted(int(p.name) for p in CKPT.iterdir() if p.is_dir() and p.name.isdigit()) if CKPT.is_dir() else []
+    return c[-1] if c else None
+
+def trainer_pids():
+    out = []
+    for p in Path("/proc").iterdir():
+        if not p.name.isdigit():
+            continue
+        try:
+            cmd = (p / "cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+        except Exception:
+            continue
+        if "FreestyleTrainer" in cmd and "checkpoints_fleubot_nexto" in cmd and "bash" not in cmd.split(" ")[0]:
+            out.append(int(p.name))
+    return out
+
+def current_policy_lr():
+    for line in CONFIG.read_text().splitlines():
+        t = line.strip()
+        if t.startswith("policy_lr:"):
+            return float(t.split(":", 1)[1].split("#")[0].strip())
+    raise RuntimeError("policy_lr not found in config")
+
+def set_policy_lr(lr):
+    lines = CONFIG.read_text().splitlines()
+    done = False
+    for i, line in enumerate(lines):
+        if line.strip().startswith("policy_lr:"):
+            indent = line[:len(line) - len(line.lstrip())]
+            lines[i] = f"{indent}policy_lr: {lr:.3g}"
+            done = True
+    if not done:
+        raise RuntimeError("policy_lr not found in config")
+    tmp = CONFIG.with_suffix(".yaml.tmp")
+    tmp.write_text("\n".join(lines) + "\n")
+    os.replace(tmp, CONFIG)
+
+def do_rollback(g, trigger_steps, reason):
+    best_src = GUARD_BEST
+    if not (best_src / "POLICY.lt").is_file():
+        raise RuntimeError(f"guard best checkpoint missing at {best_src}")
+    # Wait for a fresh save so nothing unsaved is lost (SIGINT does not save).
+    start_latest = latest_ckpt()
+    log(f"guard: rollback requested ({reason}); waiting for a fresh save after {start_latest}")
+    deadline = time.time() + 900
+    fresh = None
+    while time.time() < deadline:
+        l = latest_ckpt()
+        if l is not None and l != start_latest and (CKPT / str(l) / "POLICY.lt").is_file() and (CKPT / str(l) / "NEXTO_META.json").is_file():
+            if time.time() - (CKPT / str(l) / "NEXTO_META.json").stat().st_mtime >= 3:
+                fresh = l
+                break
+        time.sleep(1)
+    if fresh is None:
+        raise RuntimeError("guard: no fresh save within 15 minutes; rollback postponed")
+    stamp = time.strftime("%Y%m%d_%H%M%S", time.gmtime())
+    # Stop only the trainer session.
+    subprocess.run(["tmux", "kill-session", "-t", "=rltrain"], capture_output=True)
+    for _ in range(30):
+        if not trainer_pids():
+            break
+        time.sleep(1)
+    for pid in trainer_pids():
+        os.kill(pid, signal.SIGTERM)
+    time.sleep(3)
+    live = latest_ckpt()
+    live_dir = CKPT / str(live)
+    keep = GUARD_BACKUPS / f"fleubot_guard_prerollback_{live}_{stamp}"
+    shutil.copytree(live_dir, keep)
+    # Policy from best, fresh policy Adam, critic kept from the live checkpoint.
+    shutil.copy2(best_src / "POLICY.lt", live_dir / "POLICY.lt")
+    if (best_src / "NEXTO_META.json").is_file():
+        shutil.copy2(best_src / "NEXTO_META.json", live_dir / "NEXTO_META.json")
+    if (live_dir / "POLICY_OPTIM.lt").exists():
+        os.replace(live_dir / "POLICY_OPTIM.lt", keep / "POLICY_OPTIM.lt.removed_from_live")
+    old_lr = current_policy_lr()
+    new_lr = old_lr / 2.0
+    set_policy_lr(new_lr)
+    subprocess.run(["tmux", "new-session", "-d", "-s", "rltrain", f"bash {RUN_SCRIPT}"], check=True)
+    g["bad_streak"] = 0
+    g["rollbacks"] = int(g.get("rollbacks", 0)) + 1
+    g["last_rollback_steps"] = live
+    g["policy_lr"] = new_lr
+    save_guard(g)
+    log_guard_event({"event": "rollback", "trigger_eval_steps": trigger_steps, "reason": reason,
+                     "live_checkpoint": live, "restored_best_steps": g.get("best_steps"),
+                     "restored_best_win_rate": g.get("best_win_rate"),
+                     "policy_lr_before": old_lr, "policy_lr_after": new_lr,
+                     "saved_copy": str(keep)})
+
+def guard_after_eval(ckpt, rec):
+    g = load_guard()
+    if not g or not g.get("enabled", True):
+        return
+    if ckpt < int(g.get("start_steps", 0)):
+        return
+    wr = float(rec["win_rate"])
+    if g.get("best_win_rate") is None or wr > float(g["best_win_rate"]):
+        copy_ckpt(CKPT / str(ckpt), GUARD_BEST)
+        g["best_win_rate"] = wr
+        g["best_steps"] = ckpt
+        g["bad_streak"] = 0
+        save_guard(g)
+        log_guard_event({"event": "new_best", "steps": ckpt, "win_rate": wr})
+        return
+    ref = max(float(g["best_win_rate"]), GUARD_CONTROL)
+    if wr < ref - GUARD_MARGIN:
+        g["bad_streak"] = int(g.get("bad_streak", 0)) + 1
+    else:
+        g["bad_streak"] = 0
+    save_guard(g)
+    log_guard_event({"event": "check", "steps": ckpt, "win_rate": wr, "reference": ref,
+                     "threshold": round(ref - GUARD_MARGIN, 4), "bad_streak": g["bad_streak"]})
+    if g["bad_streak"] >= 2:
+        do_rollback(g, ckpt, f"2 evals in a row below {ref - GUARD_MARGIN:.3f} (eval {wr:.3f})")
+
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
     lock = open("/tmp/fleubot_nexto_eval.lock", "w")
@@ -265,6 +428,13 @@ def main():
                 boundary = (ckpt // STEP) * STEP
                 previous = last_boundary()
                 due = previous < 0 or (boundary > previous and boundary >= STEP)
+                forced = False
+                if not due and FORCE_EVAL.exists():
+                    try:
+                        forced = int(json.loads(FORCE_EVAL.read_text()).get("steps", -1)) == ckpt
+                    except Exception:
+                        forced = False
+                    due = forced
                 source = CKPT / str(ckpt)
                 ready = (source / "POLICY.lt").is_file() and (source / "NEXTO_META.json").is_file()
                 if due and ckpt >= RESET_MIN_STEPS and ready:
@@ -286,7 +456,15 @@ def main():
                         duration = time.monotonic() - started
                         record(ckpt, out, duration)
                         log(f"eval completed for {ckpt} in {duration:.1f}s")
+                        try:
+                            last = [json.loads(l) for l in JSONL.read_text().splitlines() if l.strip()][-1]
+                            guard_after_eval(ckpt, last)
+                        except Exception as ge:
+                            log(f"guard error after eval {ckpt}: {type(ge).__name__}: {ge}")
+                            append(DETAILS, traceback.format_exc())
                         status("completed", steps=ckpt, duration_seconds=round(duration, 2))
+                        if forced:
+                            FORCE_EVAL.unlink(missing_ok=True)
         except SystemExit:
             try:
                 stop_process(child)

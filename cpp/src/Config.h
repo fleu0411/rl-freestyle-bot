@@ -142,6 +142,16 @@ struct KitConfig {
     int nexto_extra_blocks = 0;
     int nexto_extra_mlp_width = 0;
 
+    // Nexto fine-tune reward weights (defaults = original Necto port values).
+    std::unordered_map<std::string, float> nexto_reward = {
+        {"goal_w", 10.0f}, {"concede_w", 0.0f}, {"win_prob_w", 10.0f}, {"goal_dist_w", 10.0f},
+        {"goal_speed_bonus_w", 2.5f}, {"goal_dist_bonus_w", 2.5f}, {"demo_w", 8.0f},
+        {"dist_w", 0.25f}, {"align_w", 0.25f}, {"boost_gain_w", 1.5f}, {"boost_lose_w", 0.8f},
+        {"touch_grass_w", 0.005f}, {"touch_height_w", 3.0f}, {"touch_accel_w", 0.5f},
+        {"flip_reset_w", 10.0f}, {"fs_air_dribble_touch_w", 0.25f}, {"fs_reset_followup_touch_w", 1.5f},
+        {"fs_flick_or_musty_touch_w", 1.0f}, {"fs_wall_takeoff_touch_w", 0.4f},
+    };
+
     CurriculumConfig curriculum;
     RewardScheduleConfig reward_schedule;
     SpaceAwarenessConfig space_awareness;
@@ -327,6 +337,7 @@ struct KitConfig {
                     else if (key == "freestyle_start_scale") freestyle_start_scale = std::stof(val);
                     else if (key == "extra_blocks") nexto_extra_blocks = std::stoi(val);
                     else if (key == "extra_mlp_width") nexto_extra_mlp_width = std::stoi(val);
+                    else if (nexto_reward.count(key)) nexto_reward[key] = std::stof(val);
                 } else if (sec0 == "curriculum") {
                     if (sec1.empty()) {
                         if (key == "enabled") curriculum.enabled = ParseBool(val);

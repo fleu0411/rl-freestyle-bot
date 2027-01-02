@@ -92,6 +92,8 @@ th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
         <span class="pill" id="bestEvalPill">Waiting for first eval</span>
       </div>
       <div class="meta" id="evalProgress" style="margin-top:6px;overflow-wrap:anywhere"></div>
+      <div class="meta" id="guardInfo" style="margin-top:4px;overflow-wrap:anywhere"></div>
+      <div style="overflow-x:auto" id="rollbackWrap"></div>
       <div class="chart-box" id="winChart" style="margin-top:10px"></div>
       <div style="overflow-x:auto" id="evalTableWrap"></div>
     </div>
@@ -271,6 +273,21 @@ async function refresh(){
         msg='Last evaluation: checkpoint '+fmtSteps(es.steps)+' · completed in '+Math.round(es.duration_seconds)+'s';
       }
       document.getElementById('evalProgress').textContent=msg;
+    }
+    {
+      const g = f.eval_guard || {};
+      const rb = f.rollbacks || [];
+      let gm = '';
+      if(g.enabled){
+        gm = 'Auto-guard ON · best ' + (g.best_win_rate!=null ? (g.best_win_rate*100).toFixed(1)+'% @ '+fmtSteps(g.best_steps) : 'pending')
+          + ' · bad-eval streak ' + (g.bad_streak||0) + '/2 · rollbacks ' + rb.filter(r=>r.event==='rollback').length
+          + (g.policy_lr!=null ? ' · policy_lr '+g.policy_lr : '');
+      }
+      document.getElementById('guardInfo').textContent = gm;
+      const rbs = rb.filter(r=>r.event==='rollback').reverse().slice(0,8);
+      document.getElementById('rollbackWrap').innerHTML = rbs.length ? '<table><tr><th>Rollback time (UTC)</th><th>Live checkpoint</th><th>Restored best</th><th>policy_lr</th><th>Reason</th></tr>'
+        + rbs.map(r=>'<tr><td>'+r.time+'</td><td>'+fmtSteps(r.live_checkpoint)+'</td><td>'+fmtSteps(r.restored_best_steps)+' ('+(r.restored_best_win_rate!=null?(r.restored_best_win_rate*100).toFixed(1)+'%':'')+')</td><td>'+r.policy_lr_before+' to '+r.policy_lr_after+'</td><td>'+String(r.reason||'')+'</td></tr>').join('')
+        + '</table>' : '';
     }
 
     // Phase & health

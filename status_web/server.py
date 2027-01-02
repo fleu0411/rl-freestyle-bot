@@ -309,6 +309,8 @@ class Cache:
                 "eval_schedule": "200 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)",
                 "eval_status": safe_json(FLEUBOT_DATA / "nexto_eval_status.json"),
                 "eval_progress": safe_json(FLEUBOT_DATA / "nexto_eval_progress.json"),
+                "eval_guard": safe_json(FLEUBOT_DATA / "nexto_guard_state.json"),
+                "rollbacks": read_evals(FLEUBOT_DATA / "nexto_rollbacks.jsonl"),
             },
             "freestyle_paused": {
                 "status": "paused",
