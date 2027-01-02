@@ -250,14 +250,14 @@ def publish_pending():
 
 # ---- Automatic eval guard -------------------------------------------------
 # Keeps a "best" checkpoint by strict win rate (wins / all games). If 2 evals in a row are
-# more than GUARD_MARGIN below max(best, GUARD_CONTROL), roll the live policy back to best
+# more than GUARD_MARGIN (7.5 points) below max(post-reset baseline, confirmed best), roll the live policy back to best
 # (fresh policy Adam, critic kept) and halve policy_lr. Every rollback is logged.
 GUARD_STATE = DATA / "nexto_guard_state.json"
 GUARD_LOG = DATA / "nexto_rollbacks.jsonl"
 GUARD_BEST = ROOT / "checkpoints_fleubot_nexto_guard_best"
 GUARD_PENDING = DATA / "nexto_guard_pending_rollback.json"
-GUARD_CONTROL = 0.44
-GUARD_MARGIN = 0.05
+GUARD_MARGIN = 0.075
+GUARD_PENDING_DIR = ROOT / "checkpoints_fleubot_nexto_guard_candidate"
 FORCE_EVAL = DATA / "nexto_eval_force.json"
 CONFIG = CODE / "config_fleubot_nexto.yaml"
 RUN_SCRIPT = ROOT / "run_fleubot_nexto.sh"
@@ -383,31 +383,71 @@ def do_rollback(g, trigger_steps, reason):
                      "policy_lr_before": old_lr, "policy_lr_after": new_lr,
                      "saved_copy": str(keep)})
 
+def guard_copy(ckpt, dest):
+    src = CKPT / str(ckpt)
+    if not (src / "POLICY.lt").is_file():
+        raise RuntimeError(f"checkpoint {ckpt} no longer on disk")
+    copy_ckpt(src, dest)
+
 def guard_after_eval(ckpt, rec):
+    """Guard rules (revised Jan 1 2027):
+    - Reference = max(post-reset baseline, confirmed best). No fixed 0.44 floor.
+    - An eval is bad only if its strict win rate is more than GUARD_MARGIN (7.5 points) below the reference.
+    - Rollback only after 2 bad evals in a row.
+    - A new best raises the bar only after a second eval confirms it (also above the old confirmed best);
+      the confirmed level is the lower of the two, so one lucky eval cannot raise the bar.
+    """
     g = load_guard()
     if not g or not g.get("enabled", True):
         return
     if ckpt < int(g.get("start_steps", 0)):
         return
     wr = float(rec["win_rate"])
-    if g.get("best_win_rate") is None or wr > float(g["best_win_rate"]):
-        copy_ckpt(CKPT / str(ckpt), GUARD_BEST)
-        g["best_win_rate"] = wr
-        g["best_steps"] = ckpt
+    baseline = float(g.get("baseline_win_rate", 0.39))
+    confirmed = float(g.get("confirmed_best_win_rate", baseline))
+    ref = max(baseline, confirmed)
+    threshold = ref - GUARD_MARGIN
+
+    if wr > confirmed:
+        pending = g.get("pending_best")
+        if pending and int(pending["steps"]) != ckpt:
+            lower = pending if float(pending["win_rate"]) <= wr else {"steps": ckpt, "win_rate": wr}
+            try:
+                guard_copy(int(lower["steps"]), GUARD_BEST)
+            except Exception:
+                guard_copy(ckpt, GUARD_BEST)
+                lower = {"steps": ckpt, "win_rate": wr}
+            g["confirmed_best_win_rate"] = float(lower["win_rate"])
+            g["confirmed_best_steps"] = int(lower["steps"])
+            g["best_win_rate"] = float(lower["win_rate"])
+            g["best_steps"] = int(lower["steps"])
+            g["pending_best"] = None
+            g["bad_streak"] = 0
+            save_guard(g)
+            log_guard_event({"event": "new_best_confirmed", "steps": int(lower["steps"]),
+                             "win_rate": float(lower["win_rate"]), "confirmed_by": ckpt})
+            return
+        try:
+            guard_copy(ckpt, GUARD_PENDING_DIR)
+            g["pending_best"] = {"steps": ckpt, "win_rate": wr}
+        except Exception as e:
+            log(f"guard: could not save candidate best {ckpt}: {e}")
         g["bad_streak"] = 0
         save_guard(g)
-        log_guard_event({"event": "new_best", "steps": ckpt, "win_rate": wr})
+        log_guard_event({"event": "candidate_best", "steps": ckpt, "win_rate": wr,
+                         "confirmed_best": confirmed, "note": "bar not raised until confirmed"})
         return
-    ref = max(float(g["best_win_rate"]), GUARD_CONTROL)
-    if wr < ref - GUARD_MARGIN:
+
+    g["pending_best"] = None
+    if wr < threshold:
         g["bad_streak"] = int(g.get("bad_streak", 0)) + 1
     else:
         g["bad_streak"] = 0
     save_guard(g)
     log_guard_event({"event": "check", "steps": ckpt, "win_rate": wr, "reference": ref,
-                     "threshold": round(ref - GUARD_MARGIN, 4), "bad_streak": g["bad_streak"]})
+                     "threshold": round(threshold, 4), "bad_streak": g["bad_streak"]})
     if g["bad_streak"] >= 2:
-        do_rollback(g, ckpt, f"2 evals in a row below {ref - GUARD_MARGIN:.3f} (eval {wr:.3f})")
+        do_rollback(g, ckpt, f"2 evals in a row below {threshold:.3f} (eval {wr:.3f})")
 
 def main():
     DATA.mkdir(parents=True, exist_ok=True)
