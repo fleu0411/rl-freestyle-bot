@@ -306,7 +306,9 @@ class Cache:
                 "nexto_evals": evals,
                 "latest_eval": latest_eval,
                 "best_eval": best_eval,
-                "eval_schedule": "Baseline at first 10M save, then every 100M steps (20 x 60s games vs frozen original Nexto)",
+                "eval_schedule": "200 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)",
+                "eval_status": safe_json(FLEUBOT_DATA / "nexto_eval_status.json"),
+                "eval_progress": safe_json(FLEUBOT_DATA / "nexto_eval_progress.json"),
             },
             "freestyle_paused": {
                 "status": "paused",

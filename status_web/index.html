@@ -87,10 +87,11 @@ th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
         <div>
           <div class="label">Win % vs Original Nexto Over Training Steps</div>
-          <div class="meta" id="evalSchedMeta">20 × 60s head-to-head matches vs frozen original Nexto (with 95% Wilson range)</div>
+          <div class="meta" id="evalSchedMeta">200 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)</div>
         </div>
         <span class="pill" id="bestEvalPill">Waiting for first eval</span>
       </div>
+      <div class="meta" id="evalProgress" style="margin-top:6px;overflow-wrap:anywhere"></div>
       <div class="chart-box" id="winChart" style="margin-top:10px"></div>
       <div style="overflow-x:auto" id="evalTableWrap"></div>
     </div>
@@ -253,6 +254,24 @@ async function refresh(){
     document.getElementById('spsMeta').textContent = `${f.sps?fmtNum(Math.round(f.sps)):'—'} steps/s overall · ${f.collection_sps?fmtNum(Math.round(f.collection_sps)):'—'} collect`;
 
     renderWinChart(f.nexto_evals);
+    if(f.eval_schedule) document.getElementById('evalSchedMeta').textContent=f.eval_schedule;
+    {
+      const es=f.eval_status || {};
+      const ep=f.eval_progress || {};
+      let msg='';
+      if(es.state==='running'){
+        msg='Evaluating checkpoint '+fmtSteps(es.steps)+' vs original Nexto';
+        if(ep.matches && ep.progress!=null){
+          msg+=' · '+(ep.progress*100).toFixed(1)+'% complete · '+String(ep.device || '').toUpperCase();
+          if(ep.eta_seconds>0) msg+=' · about '+Math.ceil(ep.eta_seconds)+'s remaining';
+        }
+      } else if(es.state==='failed'){
+        msg='Evaluation failed for checkpoint '+fmtSteps(es.steps)+': '+String(es.error || 'unknown error').split('\n')[0]+' · retrying automatically';
+      } else if(es.state==='completed' && es.duration_seconds!=null){
+        msg='Last evaluation: checkpoint '+fmtSteps(es.steps)+' · completed in '+Math.round(es.duration_seconds)+'s';
+      }
+      document.getElementById('evalProgress').textContent=msg;
+    }
 
     // Phase & health
     document.getElementById('phaseName').textContent = f.phase;
