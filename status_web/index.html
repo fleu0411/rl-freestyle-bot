@@ -52,6 +52,7 @@ footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color
 @media(max-width:850px){main{padding:22px 16px 30px}.overview{grid-template-columns:1fr 1fr}.hero{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.lower{grid-template-columns:1fr}.stages{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:480px){main{padding:18px 12px 28px}header{align-items:flex-start;gap:8px;margin-bottom:22px}.brand{gap:10px}.logo{width:36px;height:36px;border-radius:11px;flex-shrink:0}h1{font-size:20px;letter-spacing:-.5px}.sub{font-size:11px}.badge{font-size:11px;padding:5px 9px}.updated{font-size:10px}.card{padding:17px;border-radius:15px}.big{font-size:35px}.hero .big{font-size:44px}.overview{gap:10px}.unit{font-size:13px}.stage{padding:11px;gap:8px}.letter{width:26px;height:26px;flex-basis:26px}.stage .name{font-size:12px}.gates{grid-template-columns:1fr;gap:17px}.metrics{gap:10px}.metric{padding:15px}.metric .label{min-height:30px}.metricvalue{font-size:27px}.chartcard{padding:17px 13px 10px}section{margin-top:23px}footer{flex-direction:column;gap:4px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+.tablewrap{overflow-x:auto}.starttable{width:100%;border-collapse:collapse;font-size:12px;text-align:left}.starttable th{font-weight:500;color:var(--muted);padding:10px;vertical-align:bottom}.starttable td{padding:11px 10px;border-top:1px solid rgba(128,128,128,.2);white-space:nowrap;font-variant-numeric:tabular-nums}.variant span:last-child{text-align:right}
 </style>
 </head>
 <body>
@@ -74,6 +75,18 @@ footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color
   <div class="gates" id="gates"><div class="empty">Loading…</div></div>
   <div class="note" id="gateNote"></div>
   <details id="otherDetails" hidden><summary>Other stage requirements</summary><div class="gates" id="otherGates"></div></details>
+ </div>
+</section>
+<section id="startsSection" hidden>
+ <div class="card">
+  <div class="sectionhead"><h2>Starting positions</h2><span class="hint">Recent attempts in the rolling window</span></div>
+  <div class="tablewrap"><table class="starttable"><thead><tr>
+   <th>Starting position</th><th>Attempts</th><th>Controlled</th>
+   <th>5+ touch air dribble<br>control / overall</th>
+   <th>No-bounce goal<br>control / overall</th>
+   <th>Well-placed no-bounce goal<br>once it has control</th>
+   <th>Touch after flip reset<br>after a reset / overall</th>
+  </tr></thead><tbody id="starts"></tbody></table></div>
  </div>
 </section>
 <section>
@@ -118,12 +131,15 @@ function metric(label,value,hint,unit=""){return '<div class="card metric"><div 
 const row=(a,b)=>'<div class="row"><span>'+esc(a)+'</span><strong>'+esc(b)+'</strong></div>';
 function gateHTML(g){
  const unit=g.unit||"percent";
- const fmt=v=>unit==="percent"?pct(v):unit==="steps"?compact(v):fixed(v,2);
+ const fmt=v=>unit==="percent"?pct(v):unit==="steps"?compact(v):unit==="count"?(ok(v)?Number(v).toLocaleString("en-US"):"—"):fixed(v,2);
  const ratio=g.target>0?Math.max(0,Math.min(1,g.value/g.target)):(g.value>=g.target?1:0);
  const met=g.value>=g.target;
  const variants=Object.entries(g.variants||{});
  return '<div class="gate"><div class="gaterow"><span>'+esc(g.group?g.group+" · ":"")+esc(g.label)+'</span><span class="gatevalue">'+esc(fmt(g.value))+' <span>/ '+esc(fmt(g.target))+(met?' ✓':'')+'</span></span></div><div class="track" role="progressbar" aria-label="'+esc(g.label)+'" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(ratio*100)+'"><div class="fill '+(met?'met':'')+'" style="width:'+(ratio*100).toFixed(1)+'%"></div></div>'+
- (variants.length?'<details data-key="'+esc(g.key||g.label)+'"><summary>By starting position</summary><div class="variants">'+variants.map(([k,v])=>'<div class="variant"><span>'+esc(human(k.split(" / ").pop()))+'</span><span>'+esc(fmt(v))+'</span></div>').join("")+'</div></details>':'')+'</div>';
+ (ok(g.overall)?'<div class="note">'+esc(fmt(g.value))+' once it has control · '+esc(fmt(g.overall))+' overall</div>':'')+
+ (g.details||[]).map(x=>'<div class="note">'+esc(x.label)+': '+esc(pct(x.value))+' once it has control · '+esc(pct(x.overall))+' overall</div>').join("")+
+ (g.note?'<div class="note">'+esc(g.note)+'</div>':'')+
+ (variants.length?'<details data-key="'+esc(g.key||g.label)+'"><summary>By starting position</summary><div class="variants">'+variants.map(([k,v])=>'<div class="variant"><span>'+esc(human(k.split(" / ").pop()))+'</span><span>'+esc(fmt(v)+(ok(g.overall)&&ok((g.overall_variants||{})[k])?' once it has control · '+fmt(g.overall_variants[k])+' overall':''))+'</span></div>').join("")+'</div></details>':'')+'</div>';
 }
 function gates(id,list){
  const html=list.map(gateHTML).join("");
@@ -189,7 +205,7 @@ function render(d){
  else if(!current.length)put("gates",'<div class="empty">Waiting for this stage’s progress data.</div>');
  let note="";
  if(!final&&d.gates.length){
-  note="Share of attempts that meet each requirement. ";
+  note=d.stage==="B"&&d.gates.some(g=>ok(g.overall))?"“Once it has control” counts only attempts with close controlled air touches. ":"Share of attempts that meet each requirement. ";
   note+=d.gates.every(g=>g.configured)?"Targets come from the training settings.":d.gates.some(g=>g.configured)?"Targets come from the training settings, or default to 70%.":"Default target: 70%.";
  }else if(!final&&d.legacy_gates.length)note="Showing the current training requirements until the new 70% consistency stats are available.";
  if(!final&&d.checks)note+=" All requirements must hold across "+d.checks.required+" consecutive checks ("+d.checks.passed+"/"+d.checks.required+").";
@@ -197,6 +213,18 @@ function render(d){
  text("gateNote",note);
  const other=d.all_gates.filter(g=>!current.some(c=>c.key===g.key)).map(g=>({...g,group:"Stage "+g.stage}));
  $("otherDetails").hidden=!other.length;gates("otherGates",other);
+ const starts=d.starts||[];
+ $("startsSection").hidden=!starts.length;
+ put("starts",starts.map(v=>{
+  const has=ok(v.episodes)&&v.episodes>0;
+  const controlled=first(v.controlled_attempt_rate,v.gate_a2_rate);
+  const pair=(c,o,den)=>has?pct(den>0?c:null)+" / "+pct(o):"—";
+  return '<tr><td>'+esc(v.name)+'</td><td>'+(has?esc(compact(v.episodes))+" · "+esc(pct(v.share)):"No recent attempts")+'</td><td>'+(has?esc(pct(controlled)):"—")+'</td><td>'+
+   esc(pair(v.chain5_given_control_rate,v.chain5_rate,v.controlled_attempts))+'</td><td>'+
+   esc(pair(v.nobounce_goal_given_control_rate,v.nobounce_goal_rate,v.controlled_attempts))+'</td><td>'+
+   esc(has&&v.controlled_attempts>0?pct(v.placed_goal_given_control_rate):"—")+'</td><td>'+
+   esc(pair(v.reset_touch_given_reset_rate,v.reset_touch_rate,v.reset_attempts))+'</td></tr>';
+ }).join(""));
  const air=first(s.rolling_air_touches_per_ep,s.air_touches_per_ep);
  const chain=first(s.rolling_avg_air_dribble_chain,s.avg_air_dribble_chain);
  const nb=first(s.nobounce_goal_rate,s.no_bounce_dribble_goal_rate);

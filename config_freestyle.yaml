@@ -57,8 +57,10 @@ curriculum_gates:
 
   a_controlled_touch: 0.70          # At least one controlled air touch
   a_two_close_touches: 0.70         # 2+ controlled touches keeping the ball close
-  b_chain5: 0.70                    # Close controlled air dribble of 5+ touches
-  b_nobounce_goal: 0.70
+  b_controlled_attempt: 0.70        # Share of all attempts with 2+ controlled close air touches
+  b_min_controlled_attempts: 20000  # Minimum controlled attempts in the rolling window
+  b_chain5_given_control: 0.70      # Among controlled attempts: close air dribble of 5+ touches
+  b_nobounce_goal_given_control: 0.70 # Among controlled attempts: no-bounce goal
   b_placement: 0.50
   # nobounce_and_average_placement: no-bounce goal rate + average placement of those goals
   # nobounce_and_each_placed: each counted goal is no-bounce and has placement >= b_placement
@@ -76,6 +78,40 @@ curriculum_gates:
   long_chain_cap: 10
   long_close_chain_reward: 1.75
   no_bounce_dribble_goal_reward: 12.0
+
+# Relative starting-position weights for each stage; normalized when sampled.
+start_weights:
+  a_PoppedOffWall: 0.40
+  a_RollingUpWall: 0.20
+  a_UnderBallAir: 0.12
+  a_NearWallMidAir: 0.08
+  a_BallOnCarWall: 0.10
+  a_AirDribbleMid: 0.10
+  a_ResetReady: 0.00
+
+  b_PoppedOffWall: 0.27
+  b_RollingUpWall: 0.15
+  b_UnderBallAir: 0.12
+  b_NearWallMidAir: 0.06
+  b_BallOnCarWall: 0.18
+  b_AirDribbleMid: 0.22
+  b_ResetReady: 0.00
+
+  c_PoppedOffWall: 0.28
+  c_RollingUpWall: 0.10
+  c_UnderBallAir: 0.20
+  c_NearWallMidAir: 0.04
+  c_BallOnCarWall: 0.05
+  c_AirDribbleMid: 0.08
+  c_ResetReady: 0.25
+
+  d_PoppedOffWall: 0.28
+  d_RollingUpWall: 0.10
+  d_UnderBallAir: 0.20
+  d_NearWallMidAir: 0.04
+  d_BallOnCarWall: 0.05
+  d_AirDribbleMid: 0.08
+  d_ResetReady: 0.25
 
 rlbot:
   agent_id: fleu0411/rl-wall-freestyle-bot

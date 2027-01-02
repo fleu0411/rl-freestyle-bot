@@ -72,6 +72,7 @@ EnvCreateResult EnvCreateFunc(int index) {
     result.actionParser = new DefaultAction();
     result.obsBuilder = new PaddedDefaultObs();
     auto* setter = new WallFreestyleStateSetter(seed, &g_stats.curriculum_stage);
+    setter->startWeights = g_wfCfg.start_weights;
     result.stateSetter = setter;
     result.terminalConditions = {
         new GoalScoreCondition(),
@@ -183,7 +184,7 @@ int main(int argc, char* argv[]) {
     g_stats.stats_cfg = g_wfCfg;
     g_stats.active_rolling_window = g_wfCfg.rolling_window_steps;
     std::cout << "[Curriculum] Gates: A " << g_wfCfg.gate_a1_rate << "/" << g_wfCfg.gate_a2_rate
-              << ", B chain " << g_wfCfg.gate_b_chain5_rate << " goal " << g_wfCfg.gate_b_nobounce_goal_rate
+              << ", B chain given control " << g_wfCfg.gate_b_chain5_rate << " goal given control " << g_wfCfg.gate_b_nobounce_goal_rate
               << " placement " << g_wfCfg.gate_b_placement
               << ", C reset " << g_wfCfg.gate_c_reset_touch_rate << " goal " << g_wfCfg.gate_c_nobounce_goal_rate
               << "; " << g_wfCfg.gate_required_checks << " checks spanning " << g_wfCfg.gate_required_span

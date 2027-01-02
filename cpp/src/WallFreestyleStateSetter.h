@@ -12,21 +12,16 @@
 #include <random>
 
 #include "Helpers.h"
+#include "WallFreestyleStarts.h"
 
 namespace Freestyle {
-
-enum class WallDrillVariant : int {
-    PoppedOffWall = 0,     // Ball just popped off wall, car on wall or just jumped
-    RollingUpWall = 1,     // Ball rolling up side wall, car climbing right behind
-    UnderBallAir = 2,      // Car airborne under/behind ball with boost (dribble/reset/musty)
-    NearWallMidAir = 3     // Ground-to-wall curve or mid-air approach near side wall
-};
 
 class WallFreestyleStateSetter : public RLGC::StateSetter {
 public:
     std::mt19937 rng;
     std::atomic<int>* stagePtr; // 0=A, 1=B, 2=C, 3=D
-    int current_variant = 4;
+    int current_variant = START_VARIANT_COUNT;
+    StartWeights startWeights = DefaultStartWeights();
 
     explicit WallFreestyleStateSetter(uint32_t seed = 42, std::atomic<int>* curriculumStage = nullptr)
         : rng(seed), stagePtr(curriculumStage) {}
@@ -75,19 +70,91 @@ public:
     }
 
     WallDrillVariant SampleVariant(int stage) {
-        float u = Rand01();
-        if (stage >= 2) {
-            // Stage C/D: more airborne under-ball & popped-off-wall reps for flip resets & mustys.
-            if (u < 0.42f) return WallDrillVariant::PoppedOffWall;
-            if (u < 0.58f) return WallDrillVariant::RollingUpWall;
-            if (u < 0.90f) return WallDrillVariant::UnderBallAir;
-            return WallDrillVariant::NearWallMidAir;
+        const auto& w = startWeights[std::clamp(stage, 0, 3)];
+        double total = 0.0;
+        int last = 0;
+        for (int i = 0; i < START_VARIANT_COUNT; ++i) {
+            if (w[i] > 0.0) {
+                total += w[i];
+                last = i;
+            }
         }
-        // Stage A/B:
-        if (u < 0.45f) return WallDrillVariant::PoppedOffWall;
-        if (u < 0.70f) return WallDrillVariant::RollingUpWall;
-        if (u < 0.90f) return WallDrillVariant::UnderBallAir;
-        return WallDrillVariant::NearWallMidAir;
+        double u = (double)Rand01() * total;
+        for (int i = 0; i < START_VARIANT_COUNT; ++i) {
+            if (w[i] <= 0.0) continue;
+            if (u < w[i]) return (WallDrillVariant)i;
+            u -= w[i];
+        }
+        return (WallDrillVariant)last;
+    }
+
+    void SetMechanicReadyStart(Arena* arena, Car* car, WallDrillVariant variant, float side) {
+        const float SW = RLGC::CommonValues::SIDE_WALL_X;
+        const float ballRadius = 91.25f;
+        const float roof = car->config.hitboxPosOffset.z + 0.5f * car->config.hitboxSize.z;
+        const float centerForward = car->config.hitboxPosOffset.x;
+
+        if (variant == WallDrillVariant::BallOnCarWall) {
+            // Car driving up the side wall, carrying the ball on its roof or hood.
+            bool onWall = Rand01() < 0.80f;
+            float wallDistance = onWall ? 17.5f : RandUniform(35.0f, 85.0f);
+            float cy = Rand01() < 0.70f ? RandUniform(0.0f, 2800.0f) : RandUniform(-1600.0f, 0.0f);
+            float cz = RandUniform(380.0f, 1000.0f);
+            Vec cpos(side * (SW - wallDistance), cy, cz);
+            Vec fwd = SafeUnit(Vec(0.0f, RandUniform(0.25f, 0.55f), 1.0f));
+            Vec up(-side, 0.0f, 0.0f);
+            Vec cvel = fwd * RandUniform(750.0f, 1250.0f);
+            if (!onWall) cvel += up * RandUniform(30.0f, 100.0f);
+            // Slight clearance avoids an initial overlap.
+            float along = centerForward + (Rand01() < 0.5f ? RandUniform(-12.0f, 8.0f) : RandUniform(25.0f, 40.0f));
+            float height = roof + ballRadius + RandUniform(1.0f, 4.0f);
+            Vec bpos = cpos + up * height + fwd * along;
+            SetCarBasis(car, cpos, cvel, fwd, up, RandUniform(75.0f, 100.0f));
+            if (onWall) {
+                CarState cs = car->GetState();
+                cs.isOnGround = true;
+                cs.hasJumped = false;
+                cs.airTimeSinceJump = 0.0f;
+                car->SetState(cs);
+            }
+            SetBall(arena, bpos, cvel);
+        } else if (variant == WallDrillVariant::AirDribbleMid) {
+            Vec cpos(
+                side * RandUniform(0.0f, 3000.0f),
+                Rand01() < 0.80f ? RandUniform(0.0f, 3200.0f) : RandUniform(-1400.0f, 0.0f),
+                RandUniform(600.0f, 1200.0f)
+            );
+            Vec horizontal = SafeUnit(Vec(-0.6f * cpos.x + RandUniform(-300.0f, 300.0f), 5120.0f - cpos.y, 0.0f));
+            Vec cvel = horizontal * RandUniform(550.0f, 1050.0f) + Vec(0, 0, RandUniform(100.0f, 300.0f));
+            // Air dribbles are played with the nose under the ball. Aim upward at the ball;
+            // a nearly horizontal car rarely touched it with the current policy.
+            float pitch = RandUniform(0.95f, 1.20f); // About 54-69 degrees
+            Vec fwd = horizontal * std::cos(pitch) + Vec(0, 0, std::sin(pitch));
+            Vec up = horizontal * (-std::sin(pitch)) + Vec(0, 0, std::cos(pitch));
+            float front = centerForward + 0.5f * car->config.hitboxSize.x;
+            Vec bpos = cpos + fwd * (front + ballRadius + RandUniform(12.0f, 55.0f))
+                            + up * car->config.hitboxPosOffset.z;
+            SetCarBasis(car, cpos, cvel, fwd, up, RandUniform(75.0f, 100.0f));
+            SetBall(arena, bpos, cvel);
+        } else {
+            // ResetReady: wheels face the ball; the car closes the gap after the reset grace period.
+            Vec bpos(
+                side * RandUniform(0.0f, 3000.0f),
+                Rand01() < 0.75f ? RandUniform(-300.0f, 3200.0f) : RandUniform(-1400.0f, -300.0f),
+                RandUniform(1100.0f, 1500.0f)
+            );
+            Vec horizontal = SafeUnit(Vec(-0.6f * bpos.x + RandUniform(-300.0f, 300.0f), 5120.0f - bpos.y, 0.0f));
+            float behind = RandUniform(0.10f, 0.40f);
+            Vec dir = SafeUnit(Vec(0, 0, 1) + horizontal * behind + Vec(RandUniform(-0.08f, 0.08f), 0, 0));
+            float distance = RandUniform(200.0f, 235.0f);
+            Vec cpos = bpos - dir * distance;
+            Vec up = -dir;
+            Vec fwd = SafeUnit(horizontal - up * horizontal.Dot(up));
+            Vec bvel = horizontal * RandUniform(400.0f, 800.0f) + Vec(0, 0, RandUniform(100.0f, 250.0f));
+            Vec cvel = bvel + dir * RandUniform(160.0f, 190.0f);
+            SetBall(arena, bpos, bvel);
+            SetCarBasis(car, cpos, cvel, fwd, up, RandUniform(75.0f, 100.0f), true);
+        }
     }
 
     void ResetArena(Arena* arena) override {
@@ -195,6 +262,10 @@ public:
                 bvel.z + RandUniform(-40.0f, 110.0f)
             );
             SetCarBasis(car, cpos, cvel, fwd, Vec(0, 0, 1), RandUniform(80.0f, 100.0f), startNoFlip);
+        } else if (variant == WallDrillVariant::BallOnCarWall ||
+                   variant == WallDrillVariant::AirDribbleMid ||
+                   variant == WallDrillVariant::ResetReady) {
+            SetMechanicReadyStart(arena, car, variant, side);
         } else {
             // NearWallMidAir: 50% ground-to-wall curve roll, 50% mid-air approach near wall.
             if (Rand01() < 0.5f) {

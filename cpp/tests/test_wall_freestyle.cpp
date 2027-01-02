@@ -7,11 +7,13 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include <RLGymCPP/Gamestates/GameState.h>
 #include "WallFreestyleObs.h"
 #include "WallFreestyleRewards.h"
 #include "WallFreestyleTerminal.h"
+#include "WallFreestyleStateSetter.h"
 
 using namespace RLGC;
 using namespace Freestyle;
@@ -210,17 +212,24 @@ int main() {
             int a1 = 700, a2 = 700, chain5 = 700, nobounce = 700, reset = 700;
             float placement = 0.5f;
         };
-        auto add = [](WallFreestyleStats& st, const Feed& f, int v = 0) {
-            st.total_episodes.fetch_add(f.episodes);
+        // Scale synthetic episodes up so the real 20,000 controlled-attempt minimum is exercised.
+        auto add = [](WallFreestyleStats& st, const Feed& f, int v = 0, int scale = 20) {
+            st.total_episodes.fetch_add((int64_t)f.episodes * scale);
             auto& c = st.gate_counts[v];
-            c[GM_EPISODES].fetch_add(f.episodes);
-            c[GM_A1].fetch_add(f.a1);
-            c[GM_A2].fetch_add(f.a2);
-            c[GM_CHAIN5].fetch_add(f.chain5);
-            c[GM_NOBOUNCE].fetch_add(f.nobounce);
-            st.no_bounce_dribble_goals.fetch_add(f.nobounce);
-            c[GM_NOBOUNCE_PLACEMENT].fetch_add((int64_t)std::llround(f.nobounce * f.placement * 1000.0f));
-            c[GM_RESET_TOUCH].fetch_add(f.reset);
+            auto inc = [&](int metric, int64_t n) { c[metric].fetch_add(n * scale); };
+            int64_t ctrlChain = std::min(f.a2, f.chain5);
+            int64_t ctrlGoal = std::min(f.a2, f.nobounce);
+            inc(GM_CTRL_CHAIN5, ctrlChain);
+            inc(GM_CTRL_NOBOUNCE, ctrlGoal);
+            inc(GM_CTRL_NOBOUNCE_PLACEMENT, (int64_t)std::llround(ctrlGoal * f.placement * 1000.0f));
+            inc(GM_EPISODES, f.episodes);
+            inc(GM_A1, f.a1);
+            inc(GM_A2, f.a2);
+            inc(GM_CHAIN5, f.chain5);
+            inc(GM_NOBOUNCE, f.nobounce);
+            st.no_bounce_dribble_goals.fetch_add((int64_t)f.nobounce * scale);
+            inc(GM_NOBOUNCE_PLACEMENT, (int64_t)std::llround(f.nobounce * f.placement * 1000.0f));
+            inc(GM_RESET_TOUCH, f.reset);
         };
         Feed bad;
         bad.a1 = bad.a2 = bad.chain5 = bad.nobounce = bad.reset = 0;
@@ -241,8 +250,11 @@ int main() {
         };
 
         Feed good;
+        Feed conditional = good;
+        conditional.chain5 = conditional.nobounce = 490; // Exactly 70% of 700 controlled attempts.
+        CHECK(run(1, good) == 2, "B -> C advances when all controlled attempts succeed");
         CHECK(run(0, good) == 1, "A -> B advances at exactly 70%");
-        CHECK(run(1, good) == 2, "B -> C advances at exactly 70% and placement 0.5");
+        CHECK(run(1, conditional) == 2, "B -> C advances at exactly 70% of controlled attempts and placement 0.5");
         CHECK(run(2, good) == 3, "C -> D advances at exactly 70%");
         CHECK(run(3, good) == 3, "Stage D is final");
         {
@@ -250,10 +262,12 @@ int main() {
             CHECK(run(0, f) == 0, "A blocked below 70% controlled touches");
             f = good; f.a2 = 699;
             CHECK(run(0, f) == 0, "A blocked below 70% two-touch close chains");
-            f = good; f.chain5 = 699;
+            f = conditional; f.chain5 = 489;
             CHECK(run(1, f) == 1, "B blocked below 70% five-touch chains");
-            f = good; f.nobounce = 699;
+            f = conditional; f.nobounce = 489;
             CHECK(run(1, f) == 1, "B blocked below 70% no-bounce goals");
+            f = good; f.a1 = 699; f.a2 = 699; f.chain5 = 699; f.nobounce = 699;
+            CHECK(run(1, f) == 1, "B blocked when fewer than 70% of attempts are controlled");
             f = good; f.placement = 0.49f;
             CHECK(run(1, f) == 1, "B blocked when no-bounce goal placement is below 0.5");
             f = good; f.reset = 699;
@@ -368,9 +382,9 @@ int main() {
             st.GetRolling(10 * M);
             Feed v0 = bad; v0.episodes = 500; v0.a1 = 500; v0.a2 = 250; v0.chain5 = 100;
             v0.nobounce = 250; v0.placement = 0.6f; v0.reset = 50;
-            add(st, v0, 2);
+            add(st, v0, 2, 1);
             Feed v1 = bad; v1.episodes = 500;
-            add(st, v1, 1);
+            add(st, v1, 1, 1);
             st.gate_counts[2][GM_POGO].fetch_add(500);
             st.WriteStats(dir, 30 * M, 200000, "test");
             for (const char* name : {"training_stats.json", "freestyle_stats.jsonl"}) {
@@ -521,7 +535,7 @@ return total;
         };
         auto count = [](WallFreestyleStats& st, int metric) {
             int64_t n = 0;
-            for (int v = 0; v < 5; ++v) n += st.gate_counts[v][metric].load();
+            for (int v = 0; v < START_VARIANT_BUCKETS; ++v) n += st.gate_counts[v][metric].load();
             return n;
         };
 
@@ -598,7 +612,8 @@ return total;
             CHECK(rew.epGate[GM_RESET_TOUCH], "Flip reset followed by controlled touch satisfies gate");
             variant = 1;
             rew.Reset(s0);
-            CHECK(st.gate_counts[0][GM_RESET_TOUCH] == 1 && st.gate_counts[1][GM_EPISODES] == 0,
+            CHECK(st.gate_counts[0][GM_RESET_TOUCH] == 1 && st.gate_counts[1][GM_EPISODES] == 0 &&
+                  st.gate_counts[0][GM_RESET_ATTEMPT] == 1,
                   "Completed episode retains original start variant");
 
             for (int k = 0; k < 6; ++k) rew.GetReward(s0.players[0], s0, false);
@@ -610,6 +625,252 @@ return total;
             CHECK(st.total_flip_resets.load() == 2, "Negative follow-up test actually obtained a flip reset");
             rew.Reset(s0);
             CHECK(st.gate_counts[1][GM_RESET_TOUCH] == 0, "Uncontrolled touch after reset does not satisfy gate");
+        }
+    }
+
+    // 10. Conditional statistics, sample sizes, and configurable mechanic-ready starts
+    {
+        WallFreestyleConfig cfg;
+        {
+            WallFreestyleStats st;
+            st.data_dir = "/tmp/test_wall_freestyle_conditional";
+            std::filesystem::remove_all(st.data_dir);
+            st.GetRolling(0);
+            for (int v = 0; v < START_VARIANT_COUNT; ++v) {
+                WallFreestyleRewardSystem rew(cfg, &st);
+                int variant = v;
+                rew.startVariantPtr = &variant;
+                auto init = MakeState(Vec(0, 3000, 700), Vec(0, 400, 100), Vec(0, 2850, 650), Vec(0, 400, 100));
+                for (int e = 0; e < 4; ++e) {
+                    rew.Reset(init);
+                    int touches = e == 0 ? 5 : e == 1 ? 2 : e == 2 ? 5 : 0;
+                    // Last kind below: a single well-placed goal is not a controlled attempt.
+                    if (e == 3) touches = 1;
+                    for (int k = 0; k < touches; ++k) {
+                        auto hit = MakeState(Vec(0, 3200, 700), Vec(0, 1000, 200), Vec(0, 3060, 650),
+                                             Vec(0, 800, 100), false, true, false, true);
+                        rew.GetReward(hit.players[0], hit, false);
+                        auto idle = hit; idle.players[0].ballTouchedStep = false;
+                        rew.GetReward(idle.players[0], idle, false);
+                    }
+                    if (e == 0 || e == 1 || e == 3) {
+                        auto goal = MakeState(Vec(e == 1 ? 0 : 780, 5200, e == 1 ? 120 : 520), Vec(0, 1200, 0),
+                                              Vec(0, 4800, 600), Vec(0, 800, 0), false, false, false, false, true);
+                        rew.GetReward(goal.players[0], goal, true);
+                    }
+                    rew.Reset(init);
+                }
+            }
+            auto m = st.GetRolling(20000000);
+            int V = START_VARIANT_COUNT;
+            CHECK(m.Count(GM_EPISODES) == 4 * V && m.Count(GM_A2) == 3 * V, "Only close two-touch attempts count as controlled");
+            CHECK(m.Count(GM_CTRL_CHAIN5) == 2 * V && m.Count(GM_CTRL_NOBOUNCE) == 2 * V &&
+                  m.Count(GM_CTRL_NOBOUNCE_PLACED) == V, "Conditional numerators count only controlled attempts");
+            CHECK(m.Count(GM_GOOD_PLACEMENT) == 2 * V && m.Count(GM_NOBOUNCE) == 2 * V,
+                  "Unconditional goal statistics remain recorded");
+            bool attributed = true;
+            for (int v = 0; v < V; ++v) attributed = attributed && m.gates[v][GM_EPISODES] == 4;
+            CHECK(attributed && m.gates[START_VARIANT_COUNT][GM_EPISODES] == 0, "Every start variant has its own statistics");
+
+            st.gate_counts[6][GM_RESET_ATTEMPT].fetch_add(4);
+            st.gate_counts[6][GM_RESET_TOUCH].fetch_add(1);
+            m = st.GetRolling(22000000);
+            std::string js = st.GateJson(m, 0);
+            auto has = [&](const std::string& key) { return js.find(key) != std::string::npos; };
+            CHECK(has("\"controlled_attempt_rate\":0.7500") && has("\"chain5_given_control_rate\":0.6667") &&
+                  has("\"nobounce_goal_given_control_rate\":0.6667") && has("\"placed_goal_given_control_rate\":0.3333"),
+                  "Conditional rates are exported with the correct denominators");
+            CHECK(has("\"chain5_rate\":0.5000") && has("\"nobounce_goal_rate\":0.5000"),
+                  "Unconditional rates remain exported");
+            CHECK(has("\"reset_touch_given_reset_rate\":0.2500") && has("\"reset_touch_rate\":"),
+                  "Reset follow-up rate is conditional on attempts with a reset");
+            CHECK(has("\"BallOnCarWall\":{\"episodes\":4") && has("\"AirDribbleMid\":{\"episodes\":4") &&
+                  has("\"ResetReady\":{\"episodes\":4"), "New start variants are exported");
+            CHECK(js.find("\"stage_d_advanced_reached\":{\"advanced_multi_reset_2_rate\"") != std::string::npos &&
+                  !has("\"\":"), "Advanced-move export contains only advanced moves");
+            std::filesystem::remove_all(st.data_dir);
+        }
+        {
+            WallFreestyleStats::RollingMetrics m;
+            m.span = 40000000;
+            auto& c = m.gates[0];
+            c[GM_EPISODES] = 25000;
+            c[GM_A2] = 20000;
+            c[GM_CTRL_CHAIN5] = 14000;
+            c[GM_CTRL_NOBOUNCE] = 14000;
+            c[GM_CTRL_NOBOUNCE_PLACEMENT] = 14000 * 500;
+            c[GM_CHAIN5] = 14000;
+            c[GM_NOBOUNCE] = 14000;
+            c[GM_NOBOUNCE_PLACEMENT] = 14000 * 500;
+            CHECK(WallFreestyleStats::GatePasses(cfg, 1, m), "B passes at exactly 20,000 controlled attempts");
+            auto small = m; small.gates[0][GM_A2] = 19999;
+            small.gates[0][GM_EPISODES] = 20000;
+            small.gates[0][GM_CTRL_CHAIN5] = 19999;
+            small.gates[0][GM_CTRL_NOBOUNCE] = 19999;
+            small.gates[0][GM_CTRL_NOBOUNCE_PLACEMENT] = 19999 * 500;
+            CHECK(!WallFreestyleStats::GatePasses(cfg, 1, small), "B blocked with 19,999 controlled attempts");
+            auto tuned = cfg; tuned.gate_b_min_controlled_attempts = 10000;
+            CHECK(WallFreestyleStats::GatePasses(tuned, 1, small), "Controlled sample minimum is configurable");
+
+            auto uncontrolled = m;
+            uncontrolled.gates[0][GM_EPISODES] = 30000;
+            CHECK(!WallFreestyleStats::GatePasses(cfg, 1, uncontrolled), "B requires enough controlled attempts relative to all attempts");
+
+            // Uncontrolled attempts that are well placed must not improve conditional placement.
+            auto placement = m;
+            placement.gates[0][GM_CTRL_NOBOUNCE_PLACEMENT] = 14000 * 490;
+            placement.gates[0][GM_NOBOUNCE_PLACEMENT] = 14000 * 900;
+            CHECK(!WallFreestyleStats::GatePasses(cfg, 1, placement), "B uses placement of controlled no-bounce goals only");
+
+            for (int mode = 1; mode <= 2; ++mode) {
+                auto alt = cfg; alt.gate_b_goal_mode = mode;
+                auto am = m;
+                int metric = mode == 1 ? GM_CTRL_NOBOUNCE_PLACED : GM_CTRL_NOBOUNCE_OR_PLACED;
+                CHECK(!WallFreestyleStats::GatePasses(alt, 1, am), "Alternative B goal modes use conditional counts");
+                am.gates[0][metric] = 14000;
+                CHECK(WallFreestyleStats::GatePasses(alt, 1, am), "Alternative B goal modes pass at 70%");
+            }
+
+            auto reset = m;
+            reset.gates[0][GM_RESET_ATTEMPT] = 100;
+            reset.gates[0][GM_RESET_TOUCH] = 100;
+            reset.gates[0][GM_NOBOUNCE] = 25000;
+            CHECK(!WallFreestyleStats::GatePasses(cfg, 2, reset), "C -> D remains based on all attempts");
+
+            WallFreestyleStats::RollingMetrics empty;
+            empty.span = 40000000;
+            std::string js = WallFreestyleStats().GateJson(empty, 0);
+            CHECK(js.find("\"chain5_given_control_rate\":0.0000") != std::string::npos &&
+                  js.find("nan") == std::string::npos, "Empty conditional statistics are zero and finite");
+        }
+        {
+            WallFreestyleStateSetter setter(123);
+            const int N = 10000;
+            for (int stage = 0; stage < 4; ++stage) {
+                std::array<int, START_VARIANT_COUNT> n{};
+                for (int i = 0; i < N; ++i) n[(int)setter.SampleVariant(stage)]++;
+                bool matches = true;
+                double total = 0;
+                for (double w : setter.startWeights[stage]) total += w;
+                for (int v = 0; v < START_VARIANT_COUNT; ++v)
+                    matches = matches && std::fabs((double)n[v] / N - setter.startWeights[stage][v] / total) < 0.025;
+                CHECK(matches, "Sampled starts match configured stage weights");
+                CHECK(n[0] > 0 && n[1] > 0 && n[2] > 0 && n[3] > 0, "All four original starts remain in every stage");
+                if (stage == 1)
+                    CHECK(std::fabs((double)(n[4] + n[5]) / N - 0.40) < 0.025, "Stage B uses about 40% dribble-ready starts");
+                if (stage < 2) CHECK(n[6] == 0, "Reset-ready starts are disabled before stage C");
+                else CHECK(n[6] > 0, "Reset-ready starts are used in stages C and D");
+            }
+
+            std::filesystem::path dir = "/tmp/test_wall_freestyle_starts";
+            std::filesystem::remove_all(dir);
+            std::filesystem::create_directories(dir);
+            auto conf = (dir / "config.yaml").string();
+            {
+                std::ofstream f(conf);
+                f << "curriculum_gates:\n  b_chain5_given_control: 0.8\n  b_chain5: 0.3\n"
+                  << "  b_nobounce_goal: 0.2\n  b_nobounce_goal_given_control: 0.75\n"
+                  << "  b_controlled_attempt: 0.72\n  b_min_controlled_attempts: 30000\n"
+                  << "start_weights:\n";
+                for (int v = 0; v < START_VARIANT_COUNT; ++v)
+                    f << "  b_" << StartVariantName(v) << ": " << (v == 5 || v == 4 ? 2 : 0) << "\n";
+            }
+            WallFreestyleConfig loaded;
+            LoadWallCurriculumConfig(conf, loaded);
+            CHECK(std::fabs(loaded.gate_b_chain5_rate - .8) < 1e-9 &&
+                  std::fabs(loaded.gate_b_nobounce_goal_rate - .75) < 1e-9 &&
+                  std::fabs(loaded.gate_b_controlled_attempt_rate - .72) < 1e-9 &&
+                  loaded.gate_b_min_controlled_attempts == 30000,
+                  "Conditional thresholds load and override legacy keys");
+            setter.startWeights = loaded.start_weights;
+            int newStarts = 0, first = 0;
+            for (int i = 0; i < 2000; ++i) {
+                int v = (int)setter.SampleVariant(1);
+                if (v == 4 || v == 5) newStarts++;
+                if (v == 4) first++;
+            }
+            CHECK(newStarts == 2000 && first > 900 && first < 1100, "Configured start weights are normalized and zero weights disable starts");
+
+            std::string zero = "start_weights:\n";
+            for (int v = 0; v < START_VARIANT_COUNT; ++v)
+                zero += std::string("  a_") + StartVariantName(v) + ": 0\n";
+            for (const std::string& invalid : std::vector<std::string>{
+                    "start_weights:\n  a_AirDribbleMid: -1\n",
+                    "start_weights:\n  a_AirDribbleMid: nan\n",
+                    "start_weights:\n  a_Unknown: 1\n",
+                    "start_weights:\n  a_AirDribbleMid: 1\n  a_AirDribbleMid: 2\n",
+                    "curriculum_gates:\n  b_min_controlled_attempts: 0\n", zero}) {
+                { std::ofstream f(conf); f << invalid; }
+                bool threw = false;
+                try { WallFreestyleConfig x; LoadWallCurriculumConfig(conf, x); }
+                catch (const std::exception&) { threw = true; }
+                CHECK(threw, "Invalid start weights or sample minimum are rejected");
+            }
+            std::filesystem::remove_all(dir);
+        }
+        if (std::filesystem::exists("collision_meshes")) {
+            RocketSim::Init("collision_meshes", true);
+            Arena* arena = Arena::Create(GameMode::SOCCAR);
+            Car* car = arena->AddCar(Team::BLUE);
+            WallFreestyleStateSetter setter(456);
+            for (int v = 4; v < START_VARIANT_COUNT; ++v) {
+                for (auto& row : setter.startWeights) {
+                    row.fill(0.0);
+                    row[v] = 1.0;
+                }
+                bool geometry = true, finite = true;
+                int offensive = 0, onWall = 0, stillClose = 0, resetAvailable = 0;
+                const int trials = 20;
+                for (int i = 0; i < trials; ++i) {
+                    setter.ResetArena(arena);
+                    CarState c = car->GetState();
+                    BallState b = arena->ball->GetState();
+                    Vec d = b.pos - c.pos;
+                    geometry = geometry && setter.current_variant == v;
+                    if (b.pos.y >= 0) offensive++;
+                    if (v == (int)WallDrillVariant::BallOnCarWall) {
+                        float roof = car->config.hitboxPosOffset.z + .5f * car->config.hitboxSize.z;
+                        float gap = d.Dot(c.rotMat.up) - roof - 91.25f;
+                        geometry = geometry && std::fabs(c.pos.x) > RLGC::CommonValues::SIDE_WALL_X - 100.0f &&
+                            c.vel.z > 0 && c.vel.y > 0 && SafeNorm(c.vel) >= 749 && SafeNorm(c.vel) <= 1260 &&
+                            gap >= 0 && gap < 5 && SafeNorm(c.vel - b.vel) < .01f;
+                        if (c.isOnGround) onWall++;
+                    } else if (v == (int)WallDrillVariant::AirDribbleMid) {
+                        float front = car->config.hitboxPosOffset.x + .5f * car->config.hitboxSize.x;
+                        float gap = d.Dot(c.rotMat.forward) - front - 91.25f;
+                        geometry = geometry && !c.isOnGround && d.z > 150.0f && d.z < 250.0f &&
+                            gap > 10.0f && gap < 57.0f && c.rotMat.forward.Dot(SafeUnit(d)) > .98f &&
+                            SafeNorm(c.vel - b.vel) < .01f && b.vel.y > 0;
+                    } else {
+                        geometry = geometry && !c.isOnGround && !c.HasFlipOrJump() && d.z > 0 &&
+                            d.y > 0 && SafeNorm(d) >= 199 && SafeNorm(d) <= 236 &&
+                            (-c.rotMat.up).Dot(SafeUnit(d)) > .99f;
+                    }
+                    for (int step = 0; step < 12; ++step) {
+                        arena->Step(8);
+                        CarState now = car->GetState();
+                        if (v == (int)WallDrillVariant::ResetReady && now.HasFlipOrJump()) resetAvailable++;
+                        if (step == 2) {
+                            BallState earlyBall = arena->ball->GetState();
+                            if (SafeNorm(earlyBall.pos - now.pos) < 320) stillClose++;
+                        }
+                    }
+                    CarState end = car->GetState();
+                    BallState eb = arena->ball->GetState();
+                    for (float x : {end.pos.x, end.pos.y, end.pos.z, eb.pos.x, eb.pos.y, eb.pos.z})
+                        finite = finite && std::isfinite(x);
+                }
+                std::cout << StartVariantName(v) << ": offensive " << offensive << "/" << trials
+                          << ", wall contacts " << onWall << ", close after 0.2 s " << stillClose
+                          << ", reset samples " << resetAvailable << "\n";
+                CHECK(geometry, std::string(StartVariantName(v)) + " spawns with the intended geometry");
+                CHECK(finite, std::string(StartVariantName(v)) + " remains finite during simulation");
+                if (v == (int)WallDrillVariant::AirDribbleMid)
+                    CHECK(offensive >= trials / 2, "Air dribble starts are mostly in the offensive half");
+            }
+            delete arena;
+        } else {
+            std::cout << "Skipping spawn simulation: collision_meshes not available\n";
         }
     }
 

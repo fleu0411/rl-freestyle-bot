@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "Helpers.h"
+#include "WallFreestyleStarts.h"
 
 namespace Freestyle {
 
@@ -129,6 +130,9 @@ struct WallFreestyleConfig {
     int64_t gate_min_episodes = 500;
     double gate_a1_rate = 0.70;
     double gate_a2_rate = 0.70;
+    // Conditional B -> C thresholds: only attempts with 2+ controlled close air touches.
+    double gate_b_controlled_attempt_rate = 0.70;
+    int64_t gate_b_min_controlled_attempts = 20000;
     double gate_b_chain5_rate = 0.70;
     double gate_b_nobounce_goal_rate = 0.70;
     double gate_b_placement = 0.50;
@@ -173,6 +177,8 @@ struct WallFreestyleConfig {
     float w_pogo_hook = 0.0f;             // Under-ball reset -> flip touch -> reset chain
 
     // Anti-exploit caps
+    StartWeights start_weights = DefaultStartWeights();
+
     float max_touch_reward_per_ep = 55.0f;
     int max_paid_resets_per_ep = 4;
 };
@@ -255,8 +261,14 @@ inline void LoadWallCurriculumConfig(const std::string& path, WallFreestyleConfi
 
     rate("a_controlled_touch", cfg.gate_a1_rate);
     rate("a_two_close_touches", cfg.gate_a2_rate);
-    rate("b_chain5", cfg.gate_b_chain5_rate);
-    rate("b_nobounce_goal", cfg.gate_b_nobounce_goal_rate);
+    rate("b_controlled_attempt", cfg.gate_b_controlled_attempt_rate);
+    integer("b_min_controlled_attempts", cfg.gate_b_min_controlled_attempts, 1);
+    rate("b_chain5_given_control", cfg.gate_b_chain5_rate);
+    rate("b_nobounce_goal_given_control", cfg.gate_b_nobounce_goal_rate);
+    // Legacy names remain accepted; the explicit conditional names take precedence.
+    double legacyChain = cfg.gate_b_chain5_rate, legacyGoal = cfg.gate_b_nobounce_goal_rate;
+    rate("b_chain5", legacyChain);
+    rate("b_nobounce_goal", legacyGoal);
     rate("b_placement", cfg.gate_b_placement);
     rate("c_reset_touch", cfg.gate_c_reset_touch_rate);
     rate("c_nobounce_goal", cfg.gate_c_nobounce_goal_rate);
@@ -284,6 +296,18 @@ inline void LoadWallCurriculumConfig(const std::string& path, WallFreestyleConfi
         else if (v == "nobounce_or_placed") cfg.gate_b_goal_mode = 2;
         else throw std::runtime_error("Invalid b_goal_mode: " + v);
     };
+    std::unordered_map<std::string, std::function<void(const std::string&)>> startFields;
+    for (int stage = 0; stage < 4; ++stage) {
+        for (int v = 0; v < START_VARIANT_COUNT; ++v) {
+            std::string key = std::string(1, "abcd"[stage]) + "_" + StartVariantName(v);
+            startFields[key] = [&, stage, v, key](const std::string& value) {
+                double d = number(value);
+                if (d < 0.0 || d > 1000000.0)
+                    throw std::runtime_error(key + " must be a start weight between 0 and 1000000");
+                cfg.start_weights[stage][v] = d;
+            };
+        }
+    }
     fields["auto_advance"] = [&](const std::string& v) {
         if (v == "true") cfg.auto_advance = true;
         else if (v == "false") cfg.auto_advance = false;
@@ -291,6 +315,7 @@ inline void LoadWallCurriculumConfig(const std::string& path, WallFreestyleConfi
     };
 
     bool inSection = false, found = false;
+    bool inStarts = false, foundStarts = false;
     std::unordered_set<std::string> seen;
     std::string line;
     int lineNo = 0;
@@ -302,6 +327,13 @@ inline void LoadWallCurriculumConfig(const std::string& path, WallFreestyleConfi
         if (t.empty()) continue;
         if (!std::isspace((unsigned char)line[0])) {
             inSection = (t == "curriculum_gates:");
+            inStarts = (t == "start_weights:");
+            if (inStarts) {
+                if (foundStarts) throw std::runtime_error("Duplicate start_weights section");
+                foundStarts = true;
+            } else if (t.rfind("start_weights", 0) == 0) {
+                throw std::runtime_error("start_weights must be a YAML block section");
+            }
             if (inSection) {
                 if (found) throw std::runtime_error("Duplicate curriculum_gates section");
                 found = true;
@@ -310,20 +342,35 @@ inline void LoadWallCurriculumConfig(const std::string& path, WallFreestyleConfi
             }
             continue;
         }
-        if (!inSection) continue;
+        if (!inSection && !inStarts) continue;
         try {
             size_t colon = t.find(':');
             if (colon == std::string::npos) throw std::runtime_error("Expected key: value");
             std::string k = trim(t.substr(0, colon)), v = trim(t.substr(colon + 1));
             if (v.size() >= 2 && ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\'')))
                 v = v.substr(1, v.size() - 2);
-            auto it = fields.find(k);
-            if (it == fields.end()) throw std::runtime_error("Unknown curriculum_gates key: " + k);
-            if (!seen.insert(k).second) throw std::runtime_error("Duplicate curriculum_gates key: " + k);
+            auto& active = inStarts ? startFields : fields;
+            std::string section = inStarts ? "start_weights" : "curriculum_gates";
+            auto it = active.find(k);
+            if (it == active.end()) throw std::runtime_error("Unknown " + section + " key: " + k);
+            if (!seen.insert(section + "." + k).second) throw std::runtime_error("Duplicate " + section + " key: " + k);
             it->second(v);
         } catch (const std::exception& e) {
             throw std::runtime_error(path + ":" + std::to_string(lineNo) + ": " + e.what());
         }
+    }
+    if (seen.count("curriculum_gates.b_chain5") && !seen.count("curriculum_gates.b_chain5_given_control"))
+        cfg.gate_b_chain5_rate = legacyChain;
+    if (seen.count("curriculum_gates.b_nobounce_goal") && !seen.count("curriculum_gates.b_nobounce_goal_given_control"))
+        cfg.gate_b_nobounce_goal_rate = legacyGoal;
+    for (int stage = 0; stage < 4; ++stage) {
+        double total = 0.0;
+        for (double w : cfg.start_weights[stage]) {
+            if (!std::isfinite(w) || w < 0.0) throw std::runtime_error("Invalid start weight");
+            total += w;
+        }
+        if (total <= 0.0)
+            throw std::runtime_error(path + ": start_weights for stage " + std::string(1, "ABCD"[stage]) + " must not all be zero");
     }
 }
 
@@ -348,6 +395,12 @@ enum GateMetric : int {
     GM_POGO,
     GM_MUSTY_AIR,
     GM_MUSTY_GROUND,
+    GM_CTRL_CHAIN5,
+    GM_CTRL_NOBOUNCE,
+    GM_CTRL_NOBOUNCE_PLACED,
+    GM_CTRL_NOBOUNCE_OR_PLACED,
+    GM_CTRL_NOBOUNCE_PLACEMENT,
+    GM_RESET_ATTEMPT,
     GM_COUNT
 };
 
@@ -360,16 +413,43 @@ inline const char* GateMetricKey(int m) {
         "advanced_multi_reset_2_rate", "advanced_multi_reset_3_rate",
         "advanced_multi_reset_4_rate", "advanced_arsenal_musty_rate",
         "advanced_tko_rate", "advanced_pogo_rate",
-        "advanced_musty_air_rate", "advanced_musty_ground_rate"
+        "advanced_musty_air_rate", "advanced_musty_ground_rate",
+        "", "", "", "", "", "reset_attempt_rate"
     };
     return keys[m];
 }
-inline const char* StartVariantName(int v) {
-    static const char* names[4] = {"PoppedOffWall", "RollingUpWall", "UnderBallAir", "NearWallMidAir"};
-    return v >= 0 && v < 4 ? names[v] : "Unknown";
+
+inline bool IsBaseGateMetric(int k) {
+    return k >= 1 && k <= GM_RESET_ATTEMPT && k != GM_GOAL_PLACEMENT &&
+           k != GM_NOBOUNCE_PLACEMENT && (k < GM_CTRL_CHAIN5 || k == GM_RESET_ATTEMPT);
 }
-// Buckets 0-3 are the start variants; bucket 4 is reserved for unknown starts.
-using GateCounts = std::array<std::array<int64_t, GM_COUNT>, 5>;
+// Last bucket is reserved for unknown starts.
+using GateCounts = std::array<std::array<int64_t, GM_COUNT>, START_VARIANT_BUCKETS>;
+
+inline double GateRatio(int64_t n, int64_t d) {
+    return d > 0 ? (double)n / (double)d : 0.0;
+}
+
+// Conditional rates for either one start variant or the sum of all variants.
+inline std::string ConditionalGateJson(const WallFreestyleConfig& cfg, const std::array<int64_t, GM_COUNT>& c) {
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(4);
+    int64_t ctrl = c[GM_A2];
+    int goalMetric = cfg.gate_b_goal_mode == 1 ? GM_CTRL_NOBOUNCE_PLACED :
+                     cfg.gate_b_goal_mode == 2 ? GM_CTRL_NOBOUNCE_OR_PLACED : GM_CTRL_NOBOUNCE;
+    double placement = c[GM_CTRL_NOBOUNCE] > 0
+        ? (double)c[GM_CTRL_NOBOUNCE_PLACEMENT] / (1000.0 * (double)c[GM_CTRL_NOBOUNCE]) : 0.0;
+    o << "\"controlled_attempts\":" << ctrl << ","
+      << "\"controlled_attempt_rate\":" << GateRatio(ctrl, c[GM_EPISODES]) << ","
+      << "\"chain5_given_control_rate\":" << GateRatio(c[GM_CTRL_CHAIN5], ctrl) << ","
+      << "\"nobounce_goal_given_control_rate\":" << GateRatio(c[GM_CTRL_NOBOUNCE], ctrl) << ","
+      << "\"placed_goal_given_control_rate\":" << GateRatio(c[GM_CTRL_NOBOUNCE_PLACED], ctrl) << ","
+      << "\"gate_b_goal_given_control_rate\":" << GateRatio(c[goalMetric], ctrl) << ","
+      << "\"rolling_avg_nobounce_goal_placement_given_control\":" << placement << ","
+      << "\"reset_attempts\":" << c[GM_RESET_ATTEMPT] << ","
+      << "\"reset_touch_given_reset_rate\":" << GateRatio(c[GM_RESET_TOUCH], c[GM_RESET_ATTEMPT]);
+    return o.str();
+}
 
 
 
@@ -515,7 +595,7 @@ struct WallFreestyleStats {
     std::atomic<int64_t> no_bounce_dribble_goals{0};
     std::atomic<int64_t> rew_no_bounce_milli{0};
 
-    std::array<std::array<std::atomic<int64_t>, GM_COUNT>, 5> gate_counts{};
+    std::array<std::array<std::atomic<int64_t>, GM_COUNT>, START_VARIANT_BUCKETS> gate_counts{};
 
     struct RollSnap {
         int64_t ts = 0, episodes = 0, air = 0, chain = 0, noBounce = 0, chainGoals = 0, resetFollowups = 0;
@@ -528,12 +608,22 @@ struct WallFreestyleStats {
 
         int64_t Count(int m) const {
             int64_t n = 0;
-            for (int v = 0; v < 5; ++v) n += gates[v][m];
+            for (int v = 0; v < START_VARIANT_BUCKETS; ++v) n += gates[v][m];
             return n;
         }
         double Rate(int m) const {
             int64_t n = Count(GM_EPISODES);
             return n > 0 ? (double)Count(m) / (double)n : 0.0;
+        }
+        std::array<int64_t, GM_COUNT> Totals() const {
+            std::array<int64_t, GM_COUNT> c{};
+            for (int k = 0; k < GM_COUNT; ++k) c[k] = Count(k);
+            return c;
+        }
+        double ControlledRate(int metric) const { return GateRatio(Count(metric), Count(GM_A2)); }
+        double ControlledNoBouncePlacement() const {
+            int64_t n = Count(GM_CTRL_NOBOUNCE);
+            return n > 0 ? (double)Count(GM_CTRL_NOBOUNCE_PLACEMENT) / (1000.0 * (double)n) : 0.0;
         }
         double NoBouncePlacement() const {
             int64_t n = Count(GM_NOBOUNCE);
@@ -556,7 +646,7 @@ struct WallFreestyleStats {
         c.noBounce = no_bounce_dribble_goals.load(std::memory_order_relaxed);
         c.chainGoals = goals_off_chains.load(std::memory_order_relaxed);
         c.resetFollowups = total_flip_reset_followups.load(std::memory_order_relaxed);
-        for (int v = 0; v < 5; ++v)
+        for (int v = 0; v < START_VARIANT_BUCKETS; ++v)
             for (int k = 0; k < GM_COUNT; ++k)
                 c.gates[v][k] = gate_counts[v][k].load(std::memory_order_relaxed);
         return c;
@@ -581,7 +671,7 @@ struct WallFreestyleStats {
         RollingMetrics m;
         m.span = ts - base.ts;
         m.episodes = now.episodes - base.episodes;
-        for (int v = 0; v < 5; ++v)
+        for (int v = 0; v < START_VARIANT_BUCKETS; ++v)
             for (int k = 0; k < GM_COUNT; ++k)
                 m.gates[v][k] = now.gates[v][k] - base.gates[v][k];
         if (m.episodes > 0) {
@@ -674,10 +764,17 @@ struct WallFreestyleStats {
         switch (stage) {
             case 0:
                 return m.Rate(GM_A1) >= cfg.gate_a1_rate && m.Rate(GM_A2) >= cfg.gate_a2_rate;
-            case 1:
-                return m.Rate(GM_CHAIN5) >= cfg.gate_b_chain5_rate &&
-                       BGoalRate(cfg, m) >= cfg.gate_b_nobounce_goal_rate &&
-                       (cfg.gate_b_goal_mode != 0 || m.NoBouncePlacement() + 1e-9 >= cfg.gate_b_placement);
+            case 1: {
+                int goalMetric = cfg.gate_b_goal_mode == 1 ? GM_CTRL_NOBOUNCE_PLACED :
+                                 cfg.gate_b_goal_mode == 2 ? GM_CTRL_NOBOUNCE_OR_PLACED : GM_CTRL_NOBOUNCE;
+                return m.Count(GM_A2) >= cfg.gate_b_min_controlled_attempts &&
+                       m.Count(GM_A2) > 0 &&
+                       m.Rate(GM_A2) >= cfg.gate_b_controlled_attempt_rate &&
+                       m.ControlledRate(GM_CTRL_CHAIN5) >= cfg.gate_b_chain5_rate &&
+                       m.ControlledRate(goalMetric) >= cfg.gate_b_nobounce_goal_rate &&
+                       (cfg.gate_b_goal_mode != 0 ||
+                        m.ControlledNoBouncePlacement() + 1e-9 >= cfg.gate_b_placement);
+            }
             case 2:
                 return m.Rate(GM_RESET_TOUCH) >= cfg.gate_c_reset_touch_rate &&
                        m.Rate(GM_NOBOUNCE) >= cfg.gate_c_nobounce_goal_rate;
@@ -725,10 +822,11 @@ struct WallFreestyleStats {
         std::ostringstream o;
         o << std::fixed << std::setprecision(4);
         for (int k = 1; k < GM_COUNT; ++k) {
-            if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT) continue;
+            if (!IsBaseGateMetric(k)) continue;
             o << "\"" << GateMetricKey(k) << "\":" << m.Rate(k) << ",";
         }
         int64_t goals = m.Count(GM_GOALS);
+        o << ConditionalGateJson(stats_cfg, m.Totals()) << ",";
         o << "\"gate_b_goal_rate\":" << BGoalRate(stats_cfg, m) << ",";
         o << "\"rolling_avg_nobounce_goal_placement\":" << m.NoBouncePlacement() << ",";
         o << "\"rolling_avg_goal_placement\":" << (goals > 0 ? m.Count(GM_GOAL_PLACEMENT) / (1000.0 * goals) : 0.0) << ",";
@@ -744,24 +842,30 @@ struct WallFreestyleStats {
           << "\"chain5_rate\":" << stats_cfg.gate_b_chain5_rate << ","
           << "\"gate_b_goal_rate\":" << stats_cfg.gate_b_nobounce_goal_rate << ","
           << "\"rolling_avg_nobounce_goal_placement\":" << stats_cfg.gate_b_placement << ","
+          << "\"controlled_attempt_rate\":" << stats_cfg.gate_b_controlled_attempt_rate << ","
+          << "\"controlled_attempts\":" << stats_cfg.gate_b_min_controlled_attempts << ","
+          << "\"chain5_given_control_rate\":" << stats_cfg.gate_b_chain5_rate << ","
+          << "\"gate_b_goal_given_control_rate\":" << stats_cfg.gate_b_nobounce_goal_rate << ","
+          << "\"rolling_avg_nobounce_goal_placement_given_control\":" << stats_cfg.gate_b_placement << ","
           << "\"reset_touch_rate\":" << stats_cfg.gate_c_reset_touch_rate << ","
           << "\"gate_c_nobounce_goal_rate\":" << stats_cfg.gate_c_nobounce_goal_rate << ","
           << "\"advanced_move_rate\":" << stats_cfg.gate_d_advanced_rate << "},";
         o << "\"stage_d_advanced_reached\":{";
-        for (int k = GM_MULTI2; k < GM_COUNT; ++k) {
+        for (int k = GM_MULTI2; k <= GM_MUSTY_GROUND; ++k) {
             if (k != GM_MULTI2) o << ",";
             o << "\"" << GateMetricKey(k) << "\":"
               << ((m.Count(GM_EPISODES) > 0 && m.Rate(k) >= stats_cfg.gate_d_advanced_rate) ? "true" : "false");
         }
         o << "},\"start_variants\":{";
-        for (int v = 0; v < 4; ++v) {
+        for (int v = 0; v < START_VARIANT_COUNT; ++v) {
             if (v) o << ",";
             int64_t n = m.gates[v][GM_EPISODES];
             o << "\"" << StartVariantName(v) << "\":{\"episodes\":" << n;
             for (int k = 1; k < GM_COUNT; ++k) {
-                if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT) continue;
+                if (!IsBaseGateMetric(k)) continue;
                 o << ",\"" << GateMetricKey(k) << "\":" << (n > 0 ? (double)m.gates[v][k] / n : 0.0);
             }
+            o << "," << ConditionalGateJson(stats_cfg, m.gates[v]);
             int64_t nb = m.gates[v][GM_NOBOUNCE];
             o << ",\"rolling_avg_nobounce_goal_placement\":"
               << (nb > 0 ? m.gates[v][GM_NOBOUNCE_PLACEMENT] / (1000.0 * nb) : 0.0) << "}";
@@ -898,7 +1002,7 @@ public:
     WallFreestyleStats* stats;
 
     const int* startVariantPtr = nullptr;
-    int episodeVariant = 4;
+    int episodeVariant = START_VARIANT_COUNT;
     std::array<bool, GM_COUNT> epGate{};
     int closeChain = 0;
     int bestCloseChain = 0;
@@ -973,13 +1077,19 @@ public:
         stats->total_episodes.fetch_add(1, std::memory_order_relaxed);
         stats->total_air_touches.fetch_add(epAirTouches, std::memory_order_relaxed);
         {
-            int v = (episodeVariant >= 0 && episodeVariant < 4) ? episodeVariant : 4;
+            int v = (episodeVariant >= 0 && episodeVariant < START_VARIANT_COUNT) ? episodeVariant : START_VARIANT_COUNT;
             auto& counts = stats->gate_counts[v];
             epGate[GM_A1] = controlledAirTouches >= 1;
             epGate[GM_A2] = bestCloseChain >= cfg.gate_a2_touches;
             epGate[GM_CHAIN5] = bestCloseChain >= cfg.gate_b_chain_touches;
+            bool controlled = epGate[GM_A2];
+            epGate[GM_CTRL_CHAIN5] = controlled && epGate[GM_CHAIN5];
+            epGate[GM_CTRL_NOBOUNCE] = controlled && epGate[GM_NOBOUNCE];
+            epGate[GM_CTRL_NOBOUNCE_PLACED] = controlled && epGate[GM_NOBOUNCE_PLACED];
+            epGate[GM_CTRL_NOBOUNCE_OR_PLACED] = controlled && epGate[GM_NOBOUNCE_OR_PLACED];
             for (int k = 1; k < GM_COUNT; ++k) {
-                if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT || k == GM_GOALS) continue;
+                if (k == GM_GOAL_PLACEMENT || k == GM_NOBOUNCE_PLACEMENT ||
+                    k == GM_CTRL_NOBOUNCE_PLACEMENT || k == GM_GOALS) continue;
                 if (epGate[k]) counts[k].fetch_add(1, std::memory_order_relaxed);
             }
             if (gateGoalRecorded) {
@@ -987,6 +1097,8 @@ public:
                 counts[GM_GOAL_PLACEMENT].fetch_add(gateGoalPlacement, std::memory_order_relaxed);
                 if (epGate[GM_NOBOUNCE])
                     counts[GM_NOBOUNCE_PLACEMENT].fetch_add(gateGoalPlacement, std::memory_order_relaxed);
+                if (epGate[GM_CTRL_NOBOUNCE])
+                    counts[GM_CTRL_NOBOUNCE_PLACEMENT].fetch_add(gateGoalPlacement, std::memory_order_relaxed);
             }
             counts[GM_EPISODES].fetch_add(1, std::memory_order_relaxed);
         }
@@ -1008,7 +1120,7 @@ public:
 
     void Reset(const RLGC::GameState& initialState) override {
         FlushEpisodeStats();
-        episodeVariant = startVariantPtr ? *startVariantPtr : 4;
+        episodeVariant = startVariantPtr ? *startVariantPtr : START_VARIANT_COUNT;
         epGate.fill(false);
         closeChain = bestCloseChain = paidCloseChain = controlledAirTouches = 0;
         gateResetStep = -1;
@@ -1269,7 +1381,10 @@ public:
                     epGate[GM_RESET_TOUCH] = true;
                 gateResetStep = -1;
             }
-            if (isFlipReset) gateResetStep = stepCount;
+            if (isFlipReset) {
+                gateResetStep = stepCount;
+                epGate[GM_RESET_ATTEMPT] = true;
+            }
 
             // ---- Flip Reset Detection & Multi-Reset / TKO / Pogo Tracking ----
             if (isFlipReset) {

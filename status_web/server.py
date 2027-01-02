@@ -20,6 +20,15 @@ GATES = {
     "good_placement_goal_rate": (1, "Well-placed goal", ["good_placement_goal", "good_placement", "placement_goal"]),
     "reset_touch_rate": (2, "Flip reset followed by a touch", ["reset_touch", "reset_followup", "reset_follow", "flip_reset_touch"]),
 }
+VARIANT_NAMES = {
+    "PoppedOffWall":"Popped off wall",
+    "RollingUpWall":"Rolling up wall",
+    "UnderBallAir":"Under ball in air",
+    "NearWallMidAir":"Near wall in air",
+    "BallOnCarWall":"Ball on car up the wall",
+    "AirDribbleMid":"Air dribble in progress",
+    "ResetReady":"Ready for a flip reset",
+}
 HISTORY_KEYS = ["timesteps", "steps_per_sec", "air_touches_per_ep", "avg_air_dribble_chain",
                 "rolling_air_touches_per_ep", "rolling_avg_air_dribble_chain"]
 
@@ -466,29 +475,106 @@ class Collector:
                 ("C","reset_touch_rate","Flip reset followed by a touch","c_reset_touch","reset_touch_rate",.70,"percent"),
                 ("C","nobounce_goal_rate","No-bounce air dribble goal","c_nobounce_goal","gate_c_nobounce_goal_rate",.70,"percent"),
             ]
+            conditional = num(s.get("controlled_attempt_rate"))
+            comparisons = {}
+            if conditional:
+                a2n = int(a2 if num(a2) else 2)
+                b2n = int(b2 if num(b2) else 5)
+                bdefs = [
+                    ("B","controlled_attempt_rate","Controlled attempts (%s+ close air touches)" % a2n,
+                     "b_controlled_attempt","controlled_attempt_rate",.70,"percent"),
+                    ("B","chain5_given_control_rate","%s+ touch close air dribble once it has control" % b2n,
+                     "b_chain5_given_control","chain5_given_control_rate",.70,"percent"),
+                    ("B","gate_b_goal_given_control_rate",blabel+" once it has control",
+                     "b_nobounce_goal_given_control","gate_b_goal_given_control_rate",.70,"percent"),
+                ]
+                if mode == "nobounce_and_average_placement":
+                    bdefs.append(("B","rolling_avg_nobounce_goal_placement_given_control",
+                                  "Average placement of no-bounce goals once it has control","b_placement",
+                                  "rolling_avg_nobounce_goal_placement_given_control",.50,"number"))
+                bdefs.append(("B","controlled_attempts","Controlled attempts in the recent window",
+                              "b_min_controlled_attempts","controlled_attempts",20000,"count"))
+                defs = [d for d in defs if d[0]=="A"] + bdefs + [d for d in defs if d[0]=="C"]
+                comparisons = {
+                    "chain5_given_control_rate":"chain5_rate",
+                    "gate_b_goal_given_control_rate":"gate_b_goal_rate" if num(s.get("gate_b_goal_rate")) else bkey,
+                    "rolling_avg_nobounce_goal_placement_given_control":"rolling_avg_nobounce_goal_placement",
+                }
             exact=[]
             variants=s.get("start_variants") if isinstance(s.get("start_variants"),dict) else {}
-            names={"PoppedOffWall":"Popped off wall","RollingUpWall":"Rolling up wall","UnderBallAir":"Under ball in air","NearWallMidAir":"Near wall in air"}
+            names=VARIANT_NAMES
             for st,key,label,ck,ek,default,unit in defs:
                 value=s.get(key)
                 if st=="B" and ck=="b_nobounce_goal" and num(s.get("gate_b_goal_rate")):
                     value=s["gate_b_goal_rate"]
                 if not num(value): continue
-                target=cg.get(ck)
-                configured=num(target)
-                if not configured:
+                # Use the thresholds exported by the running trainer when available,
+                # because an edited config only takes effect after a restart.
+                if conditional and st=="B":
                     target=exported.get(ek)
+                    configured=num(target)
+                    if not configured:
+                        target=cg.get(ck)
+                        configured=num(target)
+                else:
+                    target=cg.get(ck)
+                    configured=num(target)
+                    if not configured:
+                        target=exported.get(ek)
                 if not num(target): target=default
                 vv={}
+                overall_key=comparisons.get(key) if st=="B" else None
+                overall_vv={}
                 for vn,vd in variants.items():
+                    name=names.get(vn,vn)
                     if isinstance(vd,dict) and num(vd.get(key)):
-                        vv[names.get(vn,vn)]=vd[key]
+                        if conditional:
+                            denominator = ("controlled_attempts" if overall_key else
+                                           "controlled_attempts" if key=="controlled_attempts" else "episodes")
+                            if key=="controlled_attempts":
+                                if not num(vd.get("episodes")) or vd["episodes"]<=0: continue
+                            elif num(vd.get(denominator)) and vd[denominator]<=0:
+                                continue
+                        vv[name]=vd[key]
+                        if overall_key:
+                            ov = vd.get(bkey) if overall_key=="gate_b_goal_rate" else vd.get(overall_key)
+                            if num(ov):
+                                overall_vv[name]=ov
                 if not variants and key in found: vv=found[key]["variants"]
-                exact.append({"key":st+"_"+key,"stage":st,"label":label,"value":value,"target":target,
-                              "configured":configured,"variants":vv,"unit":unit})
+                item={"key":st+"_"+key,"stage":st,"label":label,"value":value,"target":target,
+                      "configured":configured,"variants":vv,"unit":unit}
+                if overall_key and num(s.get(overall_key)):
+                    item["overall"]=s[overall_key]
+                    item["overall_variants"]=overall_vv
+                    if key=="gate_b_goal_given_control_rate":
+                        details=[]
+                        if mode!="nobounce_and_average_placement":
+                            details.append(["No-bounce goals",s.get("nobounce_goal_given_control_rate"),s.get("nobounce_goal_rate")])
+                        details.append(["Well-placed no-bounce goals",s.get("placed_goal_given_control_rate"),s.get("nobounce_placed_goal_rate")])
+                        item["details"]=[{"label":l,"value":v,"overall":o} for l,v,o in details if num(v) and num(o)]
+                if st=="C" and key=="reset_touch_rate" and num(s.get("reset_touch_given_reset_rate")):
+                    item["note"]="Among attempts with a flip reset: %s (informational)" % (
+                        ("%.1f%%" % (100*s["reset_touch_given_reset_rate"])) if s.get("reset_attempts",0) else "no flip resets yet")
+                exact.append(item)
             if exact:
                 gates=exact
                 current=[g for g in gates if g["stage"]==stage]
+
+        starts = []
+        raw_starts = s.get("start_variants")
+        if isinstance(raw_starts, dict):
+            total_starts = sum(v["episodes"] for v in raw_starts.values()
+                               if isinstance(v,dict) and num(v.get("episodes")))
+            for vn, vd in raw_starts.items():
+                if not isinstance(vd,dict): continue
+                fields = ["episodes","controlled_attempts","gate_a2_rate","controlled_attempt_rate",
+                          "chain5_rate","nobounce_goal_rate","chain5_given_control_rate",
+                          "nobounce_goal_given_control_rate","placed_goal_given_control_rate",
+                          "reset_attempts","reset_touch_rate","reset_touch_given_reset_rate"]
+                row = {k:vd.get(k) if num(vd.get(k)) else None for k in fields}
+                row.update({"key":str(vn),"name":VARIANT_NAMES.get(vn,str(vn)),
+                            "share":vd["episodes"]/total_starts if total_starts and num(vd.get("episodes")) else 0})
+                starts.append(row)
 
         legacy = []
         if not gates and idx < 3:
@@ -560,6 +646,7 @@ class Collector:
             "stale": bool(running and last_data and now-last_data > 120),
             "data_time":last_data, "steps":steps, "steps_per_sec":speed if running else 0,
             "stage":stage, "stage_idx":idx, "stages":[{"id":"ABCD"[i],"name":n} for i,n in enumerate(STAGES)],
+            "starts":starts,
             "gates":current, "all_gates":gates, "legacy_gates":legacy, "extra_gates":extra,
             "stats":public, "best_air_dribble":best,
             "goal_speed_kmh":s.get("avg_goal_speed_uu")*.036 if num(s.get("avg_goal_speed_uu")) else None,
