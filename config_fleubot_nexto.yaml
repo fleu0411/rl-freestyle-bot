@@ -30,7 +30,7 @@ ppo:
   timestep_limit: 0
   ts_per_iteration: 300000
   ppo_batch_size: 300000
-  ppo_minibatch_size: 75000
+  ppo_minibatch_size: 50000
   ppo_epochs: 2
   ppo_ent_coef: 0.002
   ppo_clip_range: 0.10
