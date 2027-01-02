@@ -111,6 +111,188 @@ private:
     std::exception_ptr error;
 };
 
+
+// ---- Goal-type breakdown heuristics (RocketSim state, action step = 8/120 s) ----
+// Tags are multi-label: one goal can be e.g. aerial and counterattack.
+// kickoff: goal within 5.0 s after the kickoff that started the play.
+// aerial: last touch by a car that was off the ground, with the ball above 300 uu.
+// wall_ceiling: last touch by a car off the ground and on a wall/ceiling
+//   (world contact normal pointing mostly sideways/down, normal.z < 0.5, or car above 1700 uu),
+//   and not already counted as aerial unless the car was on the wall/ceiling.
+// dribble_flick: the last toucher carried the ball (ball within 180 uu horizontally, 90-260 uu above the car,
+//   relative speed < 600) for at least 0.4 s in the last 1.0 s, and the scoring touch was a flip/flick.
+// counterattack: ball was in the scoring team's defensive half within the 4.0 s before the goal.
+// rebound_followup: the scoring team's previous touch was within 2.5 s before the last touch,
+//   and the last touch was by the scoring team (second-chance / follow-up).
+// demo_assisted: a defending car became demolished within 3.0 s before the goal.
+// own_goal: last touch was by a player of the team that conceded.
+// open_net: at the last touch, the defending car was more than 3000 uu from its own goal center,
+//   or was upfield of the ball (ball between the defender and the goal it defends).
+// ground_shot: last touch was not aerial, not wall/ceiling, not a dribble/flick, and not an own goal.
+// shot: a touch that sends the ball toward the opponent goal at > 900 uu/s, predicted (with gravity)
+//   to cross the goal line inside the goal mouth within 4 s.
+// save: a defender touches the ball within 3 s after an opponent shot, before a goal.
+enum GoalTag { GT_KICKOFF, GT_AERIAL, GT_WALL, GT_GROUND, GT_DRIBBLE, GT_COUNTER, GT_REBOUND, GT_DEMO, GT_OWN, GT_OPEN, GT_COUNT };
+static const char* kGoalTagNames[GT_COUNT] = {"kickoff","aerial","wall_ceiling","ground_shot","dribble_flick","counterattack","rebound_followup","demo_assisted","own_goal","open_net"};
+
+struct SideBreak {
+    int goals = 0;
+    int tags[GT_COUNT] = {};
+    int shots = 0, saves = 0, demos = 0;
+    double boostUsed = 0;
+    double defHalfSteps = 0, offHalfSteps = 0;
+    double goalSpeedSum = 0;
+};
+
+struct GoalTracker {
+    float t = 0;            // seconds since last kickoff
+    float lastTouchT = -1e9f;
+    int lastTouchTeam = -1; // 0 blue, 1 orange
+    bool lastOnGround = true;
+    bool lastAir = false;
+    bool lastWall = false;
+    bool lastFlick = false;
+    float prevTeamTouchT[2] = {-1e9f, -1e9f};
+    float carry[2] = {0, 0};
+    float lastCarryEndT[2] = {-1e9f, -1e9f};
+    bool prevDemoed[2] = {false, false};
+    float lastDemoedT[2] = {-1e9f, -1e9f}; // when team index became demoed
+    float lastBallInDefHalfT[2] = {-1e9f, -1e9f};
+    float lastShotT[2] = {-1e9f, -1e9f};
+    float prevBoost[2] = {33, 33};
+    bool boostInit = false;
+    float snapDefDist[2] = {0, 0};   // defender distance to own goal at last touch, index = defending team
+    bool snapDefUpfield[2] = {false, false}; // defender was upfield of the ball at last touch
+    bool haveSnap = false;
+
+    void ResetKickoff(const GameState& st) {
+        t = 0;
+        lastTouchT = -1e9f;
+        lastTouchTeam = -1;
+        prevTeamTouchT[0] = prevTeamTouchT[1] = -1e9f;
+        carry[0] = carry[1] = 0;
+        lastCarryEndT[0] = lastCarryEndT[1] = -1e9f;
+        lastShotT[0] = lastShotT[1] = -1e9f;
+        lastBallInDefHalfT[0] = lastBallInDefHalfT[1] = -1e9f;
+        boostInit = false;
+        for (const auto& p : st.players) {
+            int ti = p.team == Team::BLUE ? 0 : 1;
+            prevDemoed[ti] = p.isDemoed;
+        }
+    }
+};
+
+static bool ShotOnTarget(const GameState& st, int attackTeam) {
+    const Vec& bp = st.ball.pos;
+    const Vec& bv = st.ball.vel;
+    float goalY = attackTeam == 0 ? 5120.f : -5120.f;
+    float vy = bv.y;
+    if (attackTeam == 0 ? vy < 200.f : vy > -200.f) return false;
+    float tt = (goalY - bp.y) / vy;
+    if (tt <= 0.f || tt > 4.f) return false;
+    float x = bp.x + bv.x * tt;
+    float z = bp.z + bv.z * tt - 0.5f * 650.f * tt * tt;
+    float speed = std::sqrt(bv.Dot(bv));
+    return speed > 900.f && std::fabs(x) < 893.f && z > 0.f && z < 642.f;
+}
+
+static void UpdateTracker(GoalTracker& tr, SideBreak& blue, SideBreak& orange, const GameState& st, float dt) {
+    tr.t += dt;
+    int bi = -1, oi = -1;
+    for (int i = 0; i < (int)st.players.size(); ++i) {
+        if (st.players[i].team == Team::BLUE) bi = i; else oi = i;
+    }
+    const Player* ps[2] = {&st.players[bi], &st.players[oi]};
+    SideBreak* sb[2] = {&blue, &orange};
+    const Vec& bp = st.ball.pos;
+
+    if (bp.y < 0) tr.lastBallInDefHalfT[0] = tr.t;
+    if (bp.y > 0) tr.lastBallInDefHalfT[1] = tr.t;
+
+    for (int ti = 0; ti < 2; ++ti) {
+        const Player& p = *ps[ti];
+        // boost used
+        if (tr.boostInit && p.boost < tr.prevBoost[ti]) sb[ti]->boostUsed += tr.prevBoost[ti] - p.boost;
+        tr.prevBoost[ti] = p.boost;
+        // halves: blue defends negative y
+        bool defHalf = ti == 0 ? p.pos.y < 0 : p.pos.y > 0;
+        if (defHalf) sb[ti]->defHalfSteps += 1; else sb[ti]->offHalfSteps += 1;
+        // demos
+        if (p.isDemoed && !tr.prevDemoed[ti]) {
+            tr.lastDemoedT[ti] = tr.t;
+            sb[1 - ti]->demos += 1;
+        }
+        tr.prevDemoed[ti] = p.isDemoed;
+
+        // carry detection
+        float dx = bp.x - p.pos.x, dy = bp.y - p.pos.y;
+        float hd = std::sqrt(dx * dx + dy * dy);
+        float dz = bp.z - p.pos.z;
+        float rel = std::sqrt((st.ball.vel - p.vel).Dot(st.ball.vel - p.vel));
+        bool carrying = hd < 180.f && dz > 90.f && dz < 260.f && rel < 600.f;
+        if (carrying) tr.carry[ti] += dt;
+        else {
+            if (tr.carry[ti] >= 0.4f) tr.lastCarryEndT[ti] = tr.t;
+            tr.carry[ti] = 0;
+        }
+
+        if (p.ballTouchedStep) {
+            // save: defender touches within 3 s of opponent shot
+            if (tr.t - tr.lastShotT[1 - ti] <= 3.0f) {
+                sb[ti]->saves += 1;
+                tr.lastShotT[1 - ti] = -1e9f;
+            }
+            bool shot = ShotOnTarget(st, ti);
+            if (shot) {
+                sb[ti]->shots += 1;
+                tr.lastShotT[ti] = tr.t;
+            }
+            tr.prevTeamTouchT[ti] = tr.lastTouchTeam == ti ? tr.lastTouchT : tr.prevTeamTouchT[ti];
+            // previous touch by same team before this one
+            if (tr.lastTouchTeam == ti) tr.prevTeamTouchT[ti] = tr.lastTouchT;
+            tr.lastTouchT = tr.t;
+            tr.lastTouchTeam = ti;
+            tr.lastOnGround = p.isOnGround;
+            tr.lastAir = !p.isOnGround && bp.z > 300.f;
+            bool wallContact = p.worldContact.hasContact && p.worldContact.contactNormal.z < 0.5f;
+            tr.lastWall = !p.isOnGround && (wallContact || p.pos.z > 1700.f || std::fabs(p.pos.x) > 3900.f);
+            bool carried = tr.carry[ti] >= 0.4f || (tr.t - tr.lastCarryEndT[ti] <= 1.0f);
+            tr.lastFlick = carried && p.isFlipping;
+            // Snapshot both defenders relative to the ball at this touch, for open-net.
+            for (int d = 0; d < 2; ++d) {
+                const Player& dp = *ps[d];
+                float goalY = d == 0 ? -5120.f : 5120.f;
+                float ddy = dp.pos.y - goalY;
+                tr.snapDefDist[d] = std::sqrt(dp.pos.x * dp.pos.x + ddy * ddy + dp.pos.z * dp.pos.z);
+                // Upfield of the ball: defender is farther from the goal it defends than the ball is.
+                tr.snapDefUpfield[d] = d == 0 ? dp.pos.y > bp.y : dp.pos.y < bp.y;
+            }
+            tr.haveSnap = true;
+        }
+    }
+    tr.boostInit = true;
+}
+
+static void ClassifyGoal(GoalTracker& tr, SideBreak& scorer, const GameState& st, int scoringTeam, int defendIdx, const Player& defender) {
+    scorer.goals++;
+    scorer.goalSpeedSum += std::sqrt(st.ball.vel.Dot(st.ball.vel));
+    bool own = tr.lastTouchTeam >= 0 && tr.lastTouchTeam != scoringTeam;
+    if (tr.t <= 5.0f) scorer.tags[GT_KICKOFF]++;
+    if (tr.lastAir) scorer.tags[GT_AERIAL]++;
+    if (tr.lastWall) scorer.tags[GT_WALL]++;
+    if (tr.lastFlick && !own) scorer.tags[GT_DRIBBLE]++;
+    if (tr.t - tr.lastBallInDefHalfT[scoringTeam] <= 4.0f) scorer.tags[GT_COUNTER]++;
+    if (!own && tr.lastTouchTeam == scoringTeam && tr.t - tr.prevTeamTouchT[scoringTeam] <= 2.5f && tr.prevTeamTouchT[scoringTeam] > -1e8f)
+        scorer.tags[GT_REBOUND]++;
+    if (tr.t - tr.lastDemoedT[defendIdx] <= 3.0f) scorer.tags[GT_DEMO]++;
+    if (own) scorer.tags[GT_OWN]++;
+    // Open net is judged at the last touch, not at the goal frame: once the ball is in the net,
+    // every defender is upfield of it.
+    if (tr.haveSnap && (tr.snapDefDist[defendIdx] > 3000.f || tr.snapDefUpfield[defendIdx]))
+        scorer.tags[GT_OPEN]++;
+    if (!tr.lastAir && !tr.lastWall && !tr.lastFlick && !own) scorer.tags[GT_GROUND]++;
+}
+
 struct EvalMatch {
     int index;
     bool candIsBlue;
@@ -128,6 +310,8 @@ struct EvalMatch {
     int candAirTouches = 0, baseAirTouches = 0;
     int candFlips = 0, baseFlips = 0;
     int candDashes = 0, totalSteps = 0;
+    GoalTracker tracker;
+    SideBreak candBreak, baseBreak;
 
     explicit EvalMatch(int i) : index(i), candIsBlue(i % 2 == 0) {
         arena = Arena::Create(GameMode::SOCCAR);
@@ -136,6 +320,7 @@ struct EvalMatch {
         kickoffSetter.ResetArena(arena);
         curState = GameState(arena);
         mr.Reset(curState);
+        tracker.ResetKickoff(curState);
     }
     ~EvalMatch() { delete arena; }
     EvalMatch(const EvalMatch&) = delete;
@@ -281,6 +466,7 @@ int RunEvaluation(int argc, char* argv[]) {
 
     int candGoals = 0, baseGoals = 0;
     int candWins = 0, baseWins = 0, ties = 0;
+    SideBreak totCand, totBase;
     int candTouches = 0, baseTouches = 0;
     int candAirTouches = 0, baseAirTouches = 0;
     int candFlips = 0, baseFlips = 0;
@@ -449,13 +635,31 @@ int RunEvaluation(int argc, char* argv[]) {
             g.mr.Compute(curState, mt, me);
             g.candDashes += me[cP.carId].wave_dash + me[cP.carId].zap_dash + me[cP.carId].wall_dash;
 
+            {
+                SideBreak& blueB = g.candIsBlue ? g.candBreak : g.baseBreak;
+                SideBreak& orangeB = g.candIsBlue ? g.baseBreak : g.candBreak;
+                UpdateTracker(g.tracker, blueB, orangeB, curState, tickSkip / 120.0f);
+            }
+
             if (scored) {
                 bool candScored = (g.candIsBlue && scoredBy == Team::BLUE) || (!g.candIsBlue && scoredBy == Team::ORANGE);
+                {
+                    int scoringTeam = scoredBy == Team::BLUE ? 0 : 1;
+                    int defendIdx = 1 - scoringTeam;
+                    const Player* defender = nullptr;
+                    for (const auto& pl : curState.players) {
+                        int ti = pl.team == Team::BLUE ? 0 : 1;
+                        if (ti == defendIdx) defender = &pl;
+                    }
+                    SideBreak& sb = candScored ? g.candBreak : g.baseBreak;
+                    if (defender) ClassifyGoal(g.tracker, sb, curState, scoringTeam, defendIdx, *defender);
+                }
                 if (candScored) { g.candGoals++; }
                 else { g.baseGoals++; }
                 g.kickoffSetter.ResetArena(arena);
                 curState = GameState(arena);
                 g.mr.Reset(curState);
+                g.tracker.ResetKickoff(curState);
                 g.prevBlue = {};
                 g.prevOrange = {};
                 g.prevCandFlip = g.prevBaseFlip = false;
@@ -475,13 +679,23 @@ int RunEvaluation(int argc, char* argv[]) {
             candAirTouches += g.candAirTouches; baseAirTouches += g.baseAirTouches;
             candFlips += g.candFlips; baseFlips += g.baseFlips;
             candDashes += g.candDashes; totalSteps += g.totalSteps;
+            auto addSide = [](SideBreak& d, const SideBreak& src) {
+                d.goals += src.goals;
+                for (int k = 0; k < GT_COUNT; ++k) d.tags[k] += src.tags[k];
+                d.shots += src.shots; d.saves += src.saves; d.demos += src.demos;
+                d.boostUsed += src.boostUsed;
+                d.defHalfSteps += src.defHalfSteps; d.offHalfSteps += src.offHalfSteps;
+                d.goalSpeedSum += src.goalSpeedSum;
+            };
+            addSide(totCand, g.candBreak);
+            addSide(totBase, g.baseBreak);
             completedMatches++;
         }
         matches.clear();
     }
     report(true);
 
-    double simMin = (totalSteps * (tickSkip / 120.0)) / 60.0;
+        double simMin = (totalSteps * (tickSkip / 120.0)) / 60.0;
     double goalShare = (candGoals + baseGoals > 0) ? ((double)candGoals / (double)(candGoals + baseGoals)) : 0.5;
 
     std::cout << std::fixed << std::setprecision(4)
@@ -499,7 +713,26 @@ int RunEvaluation(int argc, char* argv[]) {
               << ", \"base_flips_per_min\": " << (baseFlips / simMin)
               << ", \"cand_dashes\": " << candDashes
               << ", \"sim_minutes\": " << simMin
-              << "}\n";
+              << ", \"goal_breakdown\": {";
+    auto emitSide = [&](const char* name, const SideBreak& b) {
+        double half = b.defHalfSteps + b.offHalfSteps;
+        std::cout << "\"" << name << "\": {\"goals\": " << b.goals;
+        for (int k = 0; k < GT_COUNT; ++k)
+            std::cout << ", \"" << kGoalTagNames[k] << "\": " << b.tags[k];
+        std::cout << ", \"shots\": " << b.shots
+                  << ", \"saves\": " << b.saves
+                  << ", \"demos\": " << b.demos
+                  << ", \"boost_used_per_min\": " << (simMin > 0 ? b.boostUsed / simMin : 0)
+                  << ", \"defensive_half_frac\": " << (half > 0 ? b.defHalfSteps / half : 0)
+                  << ", \"offensive_half_frac\": " << (half > 0 ? b.offHalfSteps / half : 0)
+                  << ", \"avg_ball_speed_at_goal\": " << (b.goals > 0 ? b.goalSpeedSum / b.goals : 0)
+                  << "}";
+    };
+    emitSide("us", totCand);
+    std::cout << ", ";
+    emitSide("nexto", totBase);
+    std::cout << "}";
+    std::cout << "}\n";
     return 0;
 }
 

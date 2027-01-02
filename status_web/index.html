@@ -87,7 +87,7 @@ th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
       <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px">
         <div>
           <div class="label">Win % vs Original Nexto Over Training Steps</div>
-          <div class="meta" id="evalSchedMeta">200 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)</div>
+          <div class="meta" id="evalSchedMeta">2000 × 180s head-to-head matches vs frozen original Nexto, every 50M steps (with 95% Wilson range)</div>
         </div>
         <span class="pill" id="bestEvalPill">Waiting for first eval</span>
       </div>
@@ -96,6 +96,7 @@ th{color:var(--muted);font-weight:600;font-size:.76rem;text-transform:uppercase}
       <div style="overflow-x:auto" id="rollbackWrap"></div>
       <div class="chart-box" id="winChart" style="margin-top:10px"></div>
       <div style="overflow-x:auto" id="evalTableWrap"></div>
+      <div style="overflow-x:auto;margin-top:10px" id="goalBreakdownWrap"></div>
     </div>
 
     <div class="grid">
@@ -155,6 +156,50 @@ function fmtSci(v){
   return Number(v).toExponential(2);
 }
 
+
+function renderGoalBreakdown(evals){
+  const box = document.getElementById('goalBreakdownWrap');
+  if(!box) return;
+  const withB = (evals||[]).filter(e=>e.goal_breakdown && e.goal_breakdown.us);
+  if(!withB.length){
+    box.innerHTML = '<div class="meta">Goal-type breakdown appears after the next eval with breakdown fields.</div>';
+    return;
+  }
+  const latest = withB[withB.length-1];
+  const tags = [
+    ['goals','Goals'],['kickoff','Kickoff goal'],['aerial','Aerial'],['wall_ceiling','Wall/ceiling'],
+    ['ground_shot','Ground shot'],['dribble_flick','Dribble/flick'],['counterattack','Counterattack'],
+    ['rebound_followup','Rebound/follow-up'],['demo_assisted','Demo-assisted'],['own_goal','Own goal'],
+    ['open_net','Open net'],['shots','Shots'],['saves','Saves'],['demos','Demos'],
+    ['boost_used_per_min','Boost used/min'],['defensive_half_frac','Defensive half'],
+    ['offensive_half_frac','Offensive half'],['avg_ball_speed_at_goal','Ball speed at goal']
+  ];
+  const fmt = (k,v)=>{
+    if(v==null) return '—';
+    if(k.endsWith('_frac')) return (100*v).toFixed(1)+'%';
+    if(k==='boost_used_per_min' || k==='avg_ball_speed_at_goal') return Number(v).toFixed(0);
+    return String(v);
+  };
+  let html = '<div class="label">Goal breakdown · latest ' + (latest.one_off?'one-off ':'') + 'eval ' + fmtSteps(latest.steps) + ' · ' + latest.games + ' games</div>';
+  html += '<table><tr><th>Metric</th><th>Fleu Bot</th><th>Original Nexto</th></tr>';
+  for(const [k,label] of tags){
+    html += '<tr><td>' + label + '</td><td>' + fmt(k, latest.goal_breakdown.us[k]) + '</td><td>' + fmt(k, latest.goal_breakdown.nexto[k]) + '</td></tr>';
+  }
+  html += '</table>';
+  html += '<div class="meta" style="margin-top:8px">Trend (Fleu Bot minus Nexto). Goal tags are multi-label.</div>';
+  html += '<table><tr><th>Steps</th><th>Games</th>' + tags.slice(0,11).map(t=>'<th>'+t[1]+'</th>').join('') + '</tr>';
+  for(const e of [...withB].reverse().slice(0,8)){
+    html += '<tr><td>' + fmtSteps(e.steps) + (e.one_off?' *':'') + '</td><td>' + e.games + '</td>';
+    for(const [k] of tags.slice(0,11)){
+      const d = (e.goal_breakdown.us[k]||0) - (e.goal_breakdown.nexto[k]||0);
+      html += '<td>' + (d>0?'+':'') + d + '</td>';
+    }
+    html += '</tr>';
+  }
+  html += '</table><div class="meta">* one-off eval, not used by the guard. Scheduled evals are 2000 games.</div>';
+  box.innerHTML = html;
+}
+
 function renderWinChart(evals){
   const box = document.getElementById('winChart');
   if(!evals || !evals.length){
@@ -208,7 +253,8 @@ function renderWinChart(evals){
     const gd = e.goal_diff;
     const gdCls = gd > 0 ? 'pos' : (gd < 0 ? 'neg' : '');
     return `<tr>
-      <td>${fmtSteps(e.steps)}</td>
+      <td>${fmtSteps(e.steps)}${e.one_off?" *":""}</td>
+      <td>${e.games ?? "—"}</td>
       <td>${e.wins}–${e.losses}–${e.draws}</td>
       <td><strong>${(e.win_rate*100).toFixed(1)}%</strong></td>
       <td>${(e.ci95_low*100).toFixed(0)}%–${(e.ci95_high*100).toFixed(0)}%</td>
@@ -216,7 +262,7 @@ function renderWinChart(evals){
     </tr>`;
   }).join('');
   document.getElementById('evalTableWrap').innerHTML = `<table>
-    <thead><tr><th>Steps</th><th>W–L–D</th><th>Win %</th><th>95% Range</th><th>Goal Diff (GF–GA)</th></tr></thead>
+    <thead><tr><th>Steps</th><th>Games</th><th>W–L–D</th><th>Win %</th><th>95% Range</th><th>Goal Diff (GF–GA)</th></tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
 }
@@ -256,6 +302,7 @@ async function refresh(){
     document.getElementById('spsMeta').textContent = `${f.sps?fmtNum(Math.round(f.sps)):'—'} steps/s overall · ${f.collection_sps?fmtNum(Math.round(f.collection_sps)):'—'} collect`;
 
     renderWinChart(f.nexto_evals);
+    renderGoalBreakdown(f.nexto_evals);
     if(f.eval_schedule) document.getElementById('evalSchedMeta').textContent=f.eval_schedule;
     {
       const es=f.eval_status || {};

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (200 x 180s [3-minute] matches).
+# Evaluates latest Fleu Bot checkpoint vs frozen original Nexto (2000 x 180s [3-minute] matches).
 # Runs once on the first checkpoint at/after the 350M reset (baseline check) and then at every 50M boundary.
 # Also runs the automatic eval guard (best checkpoint, rollback after 2 bad evals).
-# STEP=50000000 MATCHES=200 MATCH_SECS=180
+# STEP=50000000 MATCHES=2000 MATCH_SECS=180
 set -u
 cd /root/rl-freestyle-bot-nexto || exit 1
 export LD_LIBRARY_PATH="/opt/conda/lib/python3.11/site-packages/torch/lib:/opt/conda/lib:$LD_LIBRARY_PATH"
@@ -22,7 +22,7 @@ DETAILS = ROOT / "fleubot_nexto_eval_details.log"
 STATUS = DATA / "nexto_eval_status.json"
 PROGRESS = DATA / "nexto_eval_progress.json"
 STEP = 50000000
-MATCHES = 200
+MATCHES = 2000
 MATCH_SECS = 180
 RESET_MIN_STEPS = 350400512
 THREADS = 16
@@ -210,6 +210,19 @@ def record(ckpt, out, duration):
         f"win_rate={win_rate:.3f} ci95=[{lo:.3f},{hi:.3f}] goal_share={out['goal_share']:.3f} "
         f"touches_us_pm={out['cand_touches_per_min']:.2f} touches_nexto_pm={out['base_touches_per_min']:.2f}"
     )
+    gb = out.get("goal_breakdown")
+    if isinstance(gb, dict):
+        def fmt(side):
+            d = gb.get(side) or {}
+            keys = ["kickoff","aerial","wall_ceiling","ground_shot","dribble_flick","counterattack","rebound_followup","demo_assisted","own_goal","open_net","shots","saves","demos"]
+            parts = [f"{k}={d.get(k, 0)}" for k in keys]
+            parts.append(f"boost_pm={float(d.get('boost_used_per_min', 0)):.1f}")
+            parts.append(f"def_half={float(d.get('defensive_half_frac', 0)):.3f}")
+            parts.append(f"off_half={float(d.get('offensive_half_frac', 0)):.3f}")
+            parts.append(f"goal_speed={float(d.get('avg_ball_speed_at_goal', 0)):.0f}")
+            return " ".join(parts)
+        line += " | goals_us " + fmt("us") + " | goals_nexto " + fmt("nexto")
+
     rec = {
         "time": t, "steps": ckpt, "ckpt": str(ckpt), "games": n,
         "seconds_per_game": MATCH_SECS,
@@ -223,6 +236,8 @@ def record(ckpt, out, duration):
         "flips_us_per_min": round(float(out["cand_flips_per_min"]), 2),
         "duration_seconds": round(duration, 2),
     }
+    if isinstance(out.get("goal_breakdown"), dict):
+        rec["goal_breakdown"] = out["goal_breakdown"]
     # Persist the result before publishing it, so an output write failure does not lose the games.
     pending = DATA / "nexto_eval_pending.json"
     tmp = pending.with_suffix(".json.tmp")
@@ -256,9 +271,11 @@ GUARD_STATE = DATA / "nexto_guard_state.json"
 GUARD_LOG = DATA / "nexto_rollbacks.jsonl"
 GUARD_BEST = ROOT / "checkpoints_fleubot_nexto_guard_best"
 GUARD_PENDING = DATA / "nexto_guard_pending_rollback.json"
-GUARD_MARGIN = 0.075
+GUARD_MARGIN = 0.04
 # Sustained decline: two evals in a row each at least this far below the reference.
-GUARD_SUSTAINED_MARGIN = 0.035
+GUARD_SUSTAINED_MARGIN = 0.02
+# A single 2000-game eval confirms a new best if it beats the confirmed best by at least this much.
+GUARD_BEST_CLEAR_MARGIN = 0.02
 GUARD_PENDING_DIR = ROOT / "checkpoints_fleubot_nexto_guard_candidate"
 FORCE_EVAL = DATA / "nexto_eval_force.json"
 CONFIG = CODE / "config_fleubot_nexto.yaml"
@@ -412,6 +429,21 @@ def guard_after_eval(ckpt, rec):
     threshold = ref - GUARD_MARGIN
 
     if wr > confirmed:
+        if wr >= confirmed + GUARD_BEST_CLEAR_MARGIN:
+            try:
+                guard_copy(ckpt, GUARD_BEST)
+                g["confirmed_best_win_rate"] = wr
+                g["confirmed_best_steps"] = ckpt
+                g["best_win_rate"] = wr
+                g["best_steps"] = ckpt
+                g["pending_best"] = None
+                g["bad_streak"] = 0
+                save_guard(g)
+                log_guard_event({"event": "new_best_confirmed", "steps": ckpt, "win_rate": wr,
+                                 "confirmed_by": ckpt, "note": "single 2000-game eval cleared previous best by >= 2 points"})
+                return
+            except Exception as e:
+                log(f"guard: could not save clear new best {ckpt}: {e}")
         pending = g.get("pending_best")
         if pending and int(pending["steps"]) != ckpt:
             lower = pending if float(pending["win_rate"]) <= wr else {"steps": ckpt, "win_rate": wr}
