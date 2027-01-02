@@ -1,0 +1,170 @@
+--- a/PPOLearner.cpp	2027-01-02 02:34:34.267089088 -0500
++++ b/PPOLearner.cpp	2027-01-02 02:34:34.271089090 -0500
+@@ -197,6 +197,22 @@
+ 	bool trainCritic = config.criticLR != 0;
+ 	bool trainSharedHead = models["shared_head"] && (trainPolicy || trainCritic);
+ 
++	// Frozen Nexto anchor probabilities, computed once per rollout and reused across PPO epochs.
++	torch::Tensor cachedAnchorProbs;
++	if (config.useGuidingPolicy && trainPolicy && experience.data.states.defined()) {
++		RG_NO_GRAD;
++		const int64_t n = experience.data.states.size(0);
++		const int64_t chunk = std::max<int64_t>(1, config.miniBatchSize);
++		std::vector<torch::Tensor> parts;
++		for (int64_t start = 0; start < n; start += chunk) {
++			int64_t stop = std::min(n, start + chunk);
++			auto obs = experience.data.states.slice(0, start, stop);
++			auto masks = experience.data.actionMasks.slice(0, start, stop);
++			parts.push_back(InferPolicyProbsFromModels(guidingPolicyModels, obs, masks, config.policyTemperature, config.useHalfPrecision));
++		}
++		cachedAnchorProbs = parts.size() == 1 ? parts[0] : torch::cat(parts, 0);
++	}
++
+ 	for (int epoch = 0; epoch < config.epochs; epoch++) {
+ 
+ 		// Get randomly-ordered timesteps for PPO
+@@ -230,8 +246,15 @@
+ 					float curEntropy;
+ 					{
+ 						probs = InferPolicyProbsFromModels(models, obs, actionMasks, config.policyTemperature, false);
+-						logProbs = probs.log().gather(-1, acts.unsqueeze(-1));
+-						entropy = ComputeEntropy(probs, actionMasks, config.maskEntropy);
++						auto logPolicyProbs = probs.log();
++						logProbs = logPolicyProbs.gather(-1, acts.unsqueeze(-1));
++						entropy = -(logPolicyProbs * probs).sum(-1);
++						if (config.maskEntropy) {
++							entropy /= actionMasks.to(torch::kFloat32).sum(-1).log();
++						} else {
++							entropy /= logf(actionMasks.size(-1));
++						}
++						entropy = entropy.mean();
+ 						curEntropy = deferMetrics ? 0.f : entropy.detach().cpu().item<float>();
+ 						if (deferMetrics) recordMetric(avgEntropy, entropy);
+ 						else avgEntropy += curEntropy;
+@@ -263,14 +286,20 @@
+ 
+ 					if (config.useGuidingPolicy) {
+ 						torch::Tensor guidingProbs;
+-						{
++						if (cachedAnchorProbs.defined() && batch.sampleIndices.defined()) {
++							auto idx = batch.sampleIndices.slice(0, start, stop);
++							if (idx.device() != cachedAnchorProbs.device())
++								idx = idx.to(cachedAnchorProbs.device());
++							guidingProbs = cachedAnchorProbs.index_select(0, idx);
++						} else {
+ 							RG_NO_GRAD;
+ 							guidingProbs = InferPolicyProbsFromModels(guidingPolicyModels, obs, actionMasks, config.policyTemperature, config.useHalfPrecision);
+ 						}
+ 
+ 						// KL(current || anchor): keeps the fine-tuned policy close to frozen original Nexto.
+ 						auto guidingLoss = (probs * (probs.clamp_min(1e-11f).log() - guidingProbs.clamp_min(1e-11f).log())).sum(-1).mean();
+-						avgGuidingLoss.Add(guidingLoss.detach().cpu().item<float>());
++						if (deferMetrics) recordMetric(avgGuidingLoss, guidingLoss);
++						else avgGuidingLoss.Add(guidingLoss.detach().cpu().item<float>());
+ 						guidingLoss = guidingLoss * config.guidingStrength;
+ 						ppoLoss = ppoLoss + guidingLoss;
+ 					}
+--- a/Learner.cpp	2027-01-02 02:34:34.267089088 -0500
++++ b/Learner.cpp	2027-01-02 02:34:34.271089090 -0500
+@@ -629,8 +629,9 @@
+ 						envSet->Reset();
+ 						envStepTime += stepTimer.Elapsed();
+ 
+-						{
+-							std::atomic<bool> hasBadObs{false};
++						std::atomic<bool> hasBadObs{false};
++						const bool scanObsInCopy = !obsStat;
++						if (!scanObsInCopy) {
+ 							const float* obsPtr = envSet->state.obs.data.data();
+ 							const size_t obsCols = envSet->state.obs.size[1];
+ 							RLGC::g_ThreadPool.StartBatchedJobs([&](int pIdx) {
+@@ -682,21 +683,28 @@
+ 							RLGC::g_ThreadPool.StartBatchedJobs([&](int pIdx) {
+ 								const float* srcObs = obsRows.data.data() + (size_t)pIdx * obsCols;
+ 								const uint8_t* srcMask = maskRows.data.data() + (size_t)pIdx * maskCols;
++								if (scanObsInCopy) {
++									for (size_t j = 0; j < obsCols; j++) {
++										if (!std::isfinite(srcObs[j])) {
++											hasBadObs.store(true, std::memory_order_relaxed);
++											break;
++										}
++									}
++								}
+ 								if (pinnedObsPtr) {
+ 									std::memcpy(pinnedObsPtr + (size_t)pIdx * obsCols, srcObs, obsCols * sizeof(float));
+ 									std::memcpy(pinnedMaskPtr + (size_t)pIdx * maskCols, srcMask, maskCols * sizeof(uint8_t));
+ 								}
+ 								if (!render && (!oldVersion || !oldVersionPlayerMask[pIdx])) {
+ 									auto& tr = trajectories[pIdx];
+-									size_t oldObsSz = tr.states.size();
+-									tr.states.resize(oldObsSz + obsCols);
+-									std::memcpy(tr.states.data() + oldObsSz, srcObs, obsCols * sizeof(float));
+-									size_t oldMaskSz = tr.actionMasks.size();
+-									tr.actionMasks.resize(oldMaskSz + maskCols);
+-									std::memcpy(tr.actionMasks.data() + oldMaskSz, srcMask, maskCols * sizeof(uint8_t));
++									tr.states.insert(tr.states.end(), srcObs, srcObs + obsCols);
++									tr.actionMasks.insert(tr.actionMasks.end(), srcMask, srcMask + maskCols);
+ 								}
+ 							}, numPlayers, false);
+ 
++							if (scanObsInCopy && hasBadObs.load(std::memory_order_relaxed))
++								RG_ERR_CLOSE("Obs builder produced a NaN/inf value");
++
+ 							if (pinnedObsPtr) {
+ 								tStates = tPinnedStates;
+ 								tActionMasks = tPinnedActionMasks;
+@@ -732,14 +740,26 @@
+ 							torch::Tensor tdStates = tStates.to(ppo->device, true);
+ 							torch::Tensor tdActionMasks = tActionMasks.to(ppo->device, true);
+ 							ppo->InferActions(tdStates, tdActionMasks, &tActions, &tLogProbs);
+-							tActions = tActions.cpu();
+ 						}
+ 						inferTime += inferTimer.Elapsed();
+ 
+-						auto curActions = TENSOR_TO_VEC<int>(tActions);
++						std::vector<int> curActions;
+ 						FList newLogProbs;
+-						if (tLogProbs.defined() && !render)
+-							newLogProbs = TENSOR_TO_VEC<float>(tLogProbs);	
++						if (tLogProbs.defined() && tActions.defined() && tLogProbs.is_cuda() && tActions.is_cuda()
++							&& tLogProbs.numel() == tActions.numel()) {
++							auto packed = torch::stack({tActions.to(torch::kFloat32).reshape({-1}), tLogProbs.to(torch::kFloat32).reshape({-1})}, 1).cpu();
++							auto actCol = packed.select(1, 0).to(torch::kInt32).contiguous();
++							auto lpCol = packed.select(1, 1).contiguous();
++							curActions.assign(actCol.data_ptr<int>(), actCol.data_ptr<int>() + actCol.numel());
++							if (!render)
++								newLogProbs.assign(lpCol.data_ptr<float>(), lpCol.data_ptr<float>() + lpCol.numel());
++						} else {
++							if (tActions.defined() && tActions.is_cuda())
++								tActions = tActions.cpu();
++							curActions = TENSOR_TO_VEC<int>(tActions);
++							if (tLogProbs.defined() && !render)
++								newLogProbs = TENSOR_TO_VEC<float>(tLogProbs);
++						}
+ 
+ 						stepTimer.Reset();
+ 						envSet->Sync(); // Make sure the first half is done
+--- a/ExperienceBuffer.cpp	2027-01-02 02:34:34.267089088 -0500
++++ b/ExperienceBuffer.cpp	2027-01-02 02:34:34.275089091 -0500
+@@ -50,7 +50,9 @@
+ 			}
+ 		}
+ 
+-		result.push_back(_GetSamples(indices + startIdx, curBatchSize));
++		auto sampled = _GetSamples(indices + startIdx, curBatchSize);
++		sampled.sampleIndices = torch::from_blob(indices + startIdx, { (int64_t)curBatchSize }, torch::kInt64).clone();
++		result.push_back(sampled);
+ 	}
+ 
+ 	delete[] indices;
+--- a/ExperienceBuffer.h	2027-01-02 02:34:34.271089090 -0500
++++ b/ExperienceBuffer.h	2027-01-02 02:34:34.275089091 -0500
+@@ -6,6 +6,8 @@
+ 	struct ExperienceTensors {
+ 		torch::Tensor
+ 			states, actions, logProbs, targetValues, actionMasks, advantages;
++		// Original experience indices for this shuffled batch. Not part of begin/end copies.
++		torch::Tensor sampleIndices;
+ 
+ 		auto begin() { return &states; }
+ 		auto end() { return &advantages + 1; }

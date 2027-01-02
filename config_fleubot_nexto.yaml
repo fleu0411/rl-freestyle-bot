@@ -26,7 +26,7 @@ nexto:
   extra_mlp_width: 512
   # KL penalty toward frozen original Nexto (KL(current || original)).
   kl_anchor: true
-  kl_coef: 0.05
+  kl_coef: 0.02
   kl_anchor_path: "/root/rl-freestyle-bot-nexto/frozen_nexto_original"
   # Nexto fine-tune reward rebalance (Jan 1 2027): winning matters much more, farmable shaping cut.
   goal_w: 30.0
@@ -59,7 +59,7 @@ ppo:
   target_kl: 0.01
   gae_gamma: 0.992
   gae_lambda: 0.95
-  policy_lr: 0.000005
+  policy_lr: 0.00001
   critic_lr: 0.00015
   critic_layer_sizes: [512, 512, 512]
   shared_head_layer_sizes: []

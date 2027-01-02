@@ -124,7 +124,7 @@ struct NextoEARLBlockImpl : torch::nn::Module {
     }
 
     // q_in: [B, 1, 128], kv_in: [B, S, 128], key_padding_mask: [B, S] (0.0 for valid, -1e9 for padded)
-    torch::Tensor forward(torch::Tensor q_in, torch::Tensor kv_in, torch::Tensor key_padding_mask) {
+    torch::Tensor forward(torch::Tensor q_in, torch::Tensor kv_in, torch::Tensor key_padding_mask, torch::Tensor prepared_mask = {}) {
         auto qn = norm1->forward(q_in);   // [B, 1, 128]
         auto kvn = norm2->forward(kv_in); // [B, S, 128]
 
@@ -145,7 +145,9 @@ struct NextoEARLBlockImpl : torch::nn::Module {
         constexpr int64_t SDPA_MAX_B = 32768;
         torch::Tensor attn_out;
         if (B <= SDPA_MAX_B) {
-            if (key_padding_mask.defined()) {
+            if (prepared_mask.defined()) {
+                attn_out = at::scaled_dot_product_attention(q, k, v, prepared_mask);
+            } else if (key_padding_mask.defined()) {
                 auto mask4d = key_padding_mask.view({B, 1, 1, S}).to(q.scalar_type());
                 attn_out = at::scaled_dot_product_attention(q, k, v, mask4d);
             } else {
@@ -159,7 +161,9 @@ struct NextoEARLBlockImpl : torch::nn::Module {
                 auto qc = q.narrow(0, off, len);
                 auto kc = k.narrow(0, off, len);
                 auto vc = v.narrow(0, off, len);
-                if (key_padding_mask.defined()) {
+                if (prepared_mask.defined()) {
+                    parts.push_back(at::scaled_dot_product_attention(qc, kc, vc, prepared_mask.narrow(0, off, len)));
+                } else if (key_padding_mask.defined()) {
                     auto mc = key_padding_mask.narrow(0, off, len).view({len, 1, 1, S}).to(q.scalar_type());
                     parts.push_back(at::scaled_dot_product_attention(qc, kc, vc, mc));
                 } else {
@@ -277,10 +281,13 @@ struct NextoNetImpl : torch::nn::Module {
         auto q_emb = torch::relu(q_lin2->forward(torch::relu(q_lin0->forward(q))));
         auto kv_emb = torch::relu(kv_lin2->forward(torch::relu(kv_lin0->forward(kv))));
 
-        auto x = block0->forward(q_emb, kv_emb, mask);
-        x = block1->forward(x, kv_emb, mask);
+        torch::Tensor preparedMask;
+        if (mask.defined())
+            preparedMask = mask.view({B, 1, 1, nEntities}).to(q_emb.scalar_type());
+        auto x = block0->forward(q_emb, kv_emb, mask, preparedMask);
+        x = block1->forward(x, kv_emb, mask, preparedMask);
         for (auto& blk : extra_blocks) {
-            x = blk->forward(x, kv_emb, mask);
+            x = blk->forward(x, kv_emb, mask, preparedMask);
         }
         x = torch::relu(x); // [B, 1, 128]
         if (extraMlpWidth > 0) {
