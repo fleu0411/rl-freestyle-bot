@@ -1,0 +1,263 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#090d14">
+<meta name="robots" content="noindex">
+<title>Wall Freestyle Bot</title>
+<style>
+:root{color-scheme:dark;--bg:#080c12;--panel:#101620;--line:#222c3a;--text:#f1f5fa;--muted:#91a0b3;--dim:#65748a;--accent:#8ef0c1;--blue:#8cb8ff;--purple:#c3adff;--orange:#ffcb7d;--red:#ff8e95}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:radial-gradient(ellipse 900px 480px at 50% -180px,#193b38 0%,transparent 75%),var(--bg);color:var(--text);font:15px/1.5 Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1180px;margin:auto;padding:30px 28px 40px}
+header{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:30px}
+.brand{display:flex;align-items:center;gap:14px}.logo{width:46px;height:46px;border:1px solid #355a50;background:linear-gradient(145deg,#1d4038,#10231f);border-radius:14px;display:grid;place-items:center;color:var(--accent)}
+h1{font-size:25px;line-height:1.15;letter-spacing:-.7px;margin:0;font-weight:700}.sub{color:var(--muted);font-size:13px;margin-top:4px}
+.live{text-align:right}.badge{display:inline-flex;align-items:center;gap:8px;border:1px solid #2c5143;background:#12271f;color:var(--accent);padding:6px 12px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:8px;background:currentColor;box-shadow:0 0 10px currentColor}
+.badge.down{color:var(--red);background:#302023;border-color:#593239}.badge.warn{color:var(--orange);background:#30291c;border-color:#594a2e}
+.updated{font-size:12px;color:var(--muted);margin-top:7px}
+.alert{display:none;background:#30291c;border:1px solid #594a2e;color:#ffe0aa;padding:11px 15px;border-radius:12px;margin-bottom:16px;font-size:13px}
+.card{background:linear-gradient(180deg,rgba(19,26,37,.96),rgba(14,19,28,.96));border:1px solid var(--line);border-radius:18px;padding:22px;min-width:0}
+.overview{display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:14px}.hero{position:relative;overflow:hidden;border-color:#2b4c43;background:linear-gradient(125deg,#142d29,#101b20 70%)}
+.label{font-size:12px;letter-spacing:.07em;text-transform:uppercase;color:var(--muted);font-weight:600}
+.big{font-size:48px;line-height:1.15;letter-spacing:-1.8px;font-weight:650;margin:9px 0 7px;font-variant-numeric:tabular-nums}.hero .big{color:var(--accent)}
+.unit{font-size:18px;letter-spacing:0;color:var(--muted);font-weight:450}.hint{font-size:12px;color:var(--muted)}
+section{margin-top:28px}h2{font-size:17px;letter-spacing:-.25px;margin:0;font-weight:650}.sectionhead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:13px}
+.stages{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.stage{border:1px solid var(--line);background:#0d131c;border-radius:13px;padding:14px;display:flex;gap:11px;align-items:center;min-width:0}
+.letter{width:30px;height:30px;flex:0 0 30px;border-radius:9px;display:grid;place-items:center;background:#1d2633;color:var(--muted);font-weight:700;font-size:13px}
+.stage .name{font-size:13px;font-weight:600;line-height:1.3}.stage .state{font-size:11px;color:var(--dim);margin-top:3px}
+.stage.active{background:#132a24;border-color:#386b59}.stage.active .letter{background:var(--accent);color:#0b2119}.stage.done .letter{background:#203b34;color:var(--accent)}
+.progresshead{display:flex;justify-content:space-between;align-items:center;margin:23px 0 17px;gap:12px}
+.gates{display:grid;grid-template-columns:1fr 1fr;gap:19px 30px}.gate.full{grid-column:1/-1}
+.gaterow{display:flex;justify-content:space-between;align-items:baseline;gap:12px;font-size:13px;margin-bottom:8px}.gatevalue{font-variant-numeric:tabular-nums;white-space:nowrap;color:var(--text);font-weight:600}.gatevalue span{color:var(--muted);font-weight:400}
+.track{height:7px;background:#242e3d;border-radius:20px;overflow:hidden;position:relative}.fill{height:100%;border-radius:20px;background:var(--blue);transition:width .4s}.fill.met{background:var(--accent)}
+.note{margin-top:15px;color:var(--muted);font-size:12px}
+details{margin-top:15px;border-top:1px solid var(--line);padding-top:12px}summary{cursor:pointer;color:var(--muted);font-size:12px;user-select:none}details[open] summary{margin-bottom:12px}
+.variants{display:grid;gap:6px;margin-top:8px;font-size:12px;color:var(--muted)}.variant{display:flex;justify-content:space-between;gap:10px}
+.gates details{margin-top:9px;padding-top:8px}
+.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.metric{padding:18px 20px}.metric .label{font-size:11px;letter-spacing:.045em;min-height:18px}.metricvalue{font-size:30px;letter-spacing:-.8px;font-weight:650;margin:7px 0 4px;font-variant-numeric:tabular-nums}.metricvalue .unit{font-size:14px}
+.charts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.chartcard{padding:19px 16px 12px}.charthead{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:0 4px}.charthead h3{font-size:13px;font-weight:550;margin:0}.charthead strong{font-size:15px;font-variant-numeric:tabular-nums}
+svg.chart{display:block;width:100%;height:160px;margin-top:12px;overflow:visible}.charttip{height:18px;text-align:center;font-size:11px;color:var(--muted)}
+.lower{display:grid;grid-template-columns:1.3fr 1fr;gap:14px;align-items:start}.stack{display:grid;gap:14px}
+.timeline{list-style:none;padding:0;margin:20px 0 0;max-height:650px;overflow:auto;scrollbar-width:thin}
+.event{position:relative;padding:0 0 20px 25px;border-left:1px solid #293444;margin-left:5px}.event:last-child{padding-bottom:0;border-color:transparent}
+.event:before{content:"";position:absolute;left:-5px;top:6px;width:9px;height:9px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 4px #111923}.event.repeat:before,.event.record:before{background:var(--dim)}
+.eventtitle{font-size:14px;font-weight:550;line-height:1.4}.eventmeta{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:12px;color:var(--muted);margin-top:4px}.eventdetail{font-size:12px;color:var(--dim);margin-top:2px}
+.rows{margin-top:14px}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid #1d2633;font-size:13px}.row:last-child{border:0;padding-bottom:0}.row span:first-child{color:var(--muted)}.row strong{font-weight:550;font-variant-numeric:tabular-nums;text-align:right}
+.money{font-size:36px;letter-spacing:-1px;font-weight:650;margin:12px 0 0;font-variant-numeric:tabular-nums}
+.reward{margin-top:10px}.reward .gaterow{font-size:12px;margin-bottom:5px}.reward .track{height:4px}
+footer{display:flex;justify-content:space-between;gap:12px;margin-top:25px;color:var(--dim);font-size:12px}
+.empty{color:var(--muted);font-size:13px}
+@media(max-width:850px){main{padding:22px 16px 30px}.overview{grid-template-columns:1fr 1fr}.hero{grid-column:1/-1}.metrics{grid-template-columns:repeat(2,1fr)}.charts{grid-template-columns:1fr}.lower{grid-template-columns:1fr}.stages{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:480px){main{padding:18px 12px 28px}header{align-items:flex-start;gap:8px;margin-bottom:22px}.brand{gap:10px}.logo{width:36px;height:36px;border-radius:11px;flex-shrink:0}h1{font-size:20px;letter-spacing:-.5px}.sub{font-size:11px}.badge{font-size:11px;padding:5px 9px}.updated{font-size:10px}.card{padding:17px;border-radius:15px}.big{font-size:35px}.hero .big{font-size:44px}.overview{gap:10px}.unit{font-size:13px}.stage{padding:11px;gap:8px}.letter{width:26px;height:26px;flex-basis:26px}.stage .name{font-size:12px}.gates{grid-template-columns:1fr;gap:17px}.metrics{gap:10px}.metric{padding:15px}.metric .label{min-height:30px}.metricvalue{font-size:27px}.chartcard{padding:17px 13px 10px}section{margin-top:23px}footer{flex-direction:column;gap:4px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="brand"><div class="logo"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="m12 7 4.5 3.3-1.7 5.2H9.2l-1.7-5.2L12 7ZM12 3v4m8.5 3.3-4 0M17.5 19l-2.7-3.5m-5.6 0L6.5 19m-3-8.7h4"/></svg></div>
+ <div><h1>Wall Freestyle Bot</h1><div class="sub">Live training dashboard</div></div></div>
+ <div class="live"><div id="status" class="badge warn"><span class="dot"></span><span id="statusText">Connecting</span></div><div class="updated" id="updated">Loading training data…</div></div>
+</header>
+<div class="alert" id="alert" role="status"></div>
+<div class="overview">
+ <div class="card hero"><div class="label">Total training steps</div><div class="big" id="steps">—</div><div class="hint" id="exactSteps">Waiting for data</div></div>
+ <div class="card"><div class="label">Training speed</div><div class="big" id="speed">—</div><div class="hint">Steps per second</div></div>
+ <div class="card"><div class="label">Current stage</div><div class="big" id="stage">—</div><div class="hint" id="stageName">—</div></div>
+</div>
+<section>
+ <div class="card">
+  <div class="stages" id="stages"></div>
+  <div class="progresshead"><h2>Progress to next stage</h2><span class="hint" id="nextStage"></span></div>
+  <div class="gates" id="gates"><div class="empty">Loading…</div></div>
+  <div class="note" id="gateNote"></div>
+  <details id="otherDetails" hidden><summary>Other stage requirements</summary><div class="gates" id="otherGates"></div></details>
+ </div>
+</section>
+<section>
+ <div class="sectionhead"><h2>Freestyle performance</h2><span class="hint">Recent air control where available</span></div>
+ <div class="metrics" id="metrics"></div>
+</section>
+<section>
+ <div class="sectionhead"><h2>Training history</h2><span class="hint">Hover or touch a chart for details</span></div>
+ <div class="charts">
+  <div class="card chartcard"><div class="charthead"><h3>Air touches per attempt</h3><strong id="chartval0">—</strong></div><svg class="chart" id="chart0" viewBox="0 0 340 160" role="img" aria-label="Air touches over training history"></svg><div class="charttip" id="tip0"></div></div>
+  <div class="card chartcard"><div class="charthead"><h3>Average air dribble chain</h3><strong id="chartval1">—</strong></div><svg class="chart" id="chart1" viewBox="0 0 340 160" role="img" aria-label="Average air dribble chain over training history"></svg><div class="charttip" id="tip1"></div></div>
+  <div class="card chartcard"><div class="charthead"><h3>Training speed</h3><strong id="chartval2">—</strong></div><svg class="chart" id="chart2" viewBox="0 0 340 160" role="img" aria-label="Training speed over training history"></svg><div class="charttip" id="tip2"></div></div>
+ </div>
+</section>
+<section class="lower">
+ <div class="card"><div class="sectionhead"><h2>Milestones</h2><span class="hint">All times in ET</span></div><ol class="timeline" id="milestones"></ol></div>
+ <div class="stack">
+  <div class="card"><h2>Advanced mechanics</h2><div class="hint" style="margin-top:3px">Events per million training steps</div><div class="rows" id="advanced"></div></div>
+  <div class="card"><h2>Estimated rental spend</h2><div class="money" id="spend">—</div><div class="rows"><div class="row"><span>Time since this run started</span><strong id="hours">—</strong></div><div class="row"><span>Rental rate</span><strong>~$0.878 / hour</strong></div></div><div class="note">Since Jan 1, 2027, 6:15 PM ET. Includes pauses and restarts.</div></div>
+  <div class="card"><details style="margin:0;padding:0;border:0"><summary>Reward breakdown</summary><div id="rewards"></div></details><div class="rows" id="session"></div></div>
+ </div>
+</section>
+<footer><span>Updates automatically every few seconds</span><span id="saved">Read-only training status</span></footer>
+</main>
+<script>
+(() => {
+"use strict";
+const $ = id => document.getElementById(id);
+let data=null, offset=0, failed=false, fetching=false, received=0;
+const cache={};
+const ok=v=>typeof v==="number"&&Number.isFinite(v);
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const compact=v=>{if(!ok(v))return "—";const a=Math.abs(v);if(a>=1e12)return trim(v/1e12)+"T";if(a>=1e9)return trim(v/1e9)+"B";if(a>=1e6)return trim(v/1e6)+"M";if(a>=1e3)return trim(v/1e3)+"K";return trim(v)};
+function trim(v){return String(Number(v.toFixed(v!==0&&Math.abs(v)<10?2:1)))}
+const fixed=(v,n=2)=>ok(v)?v.toFixed(n):"—";
+const pct=v=>{if(!ok(v))return "—";const p=v*100;if(p>0&&p<.01)return p.toFixed(3)+"%";if(p>0&&p<1)return p.toFixed(2)+"%";return Number(p.toFixed(1))+"%"};
+const first=(...v)=>v.find(ok);
+const human=s=>String(s).replace(/_/g," ").replace(/\b\w/g,c=>c.toUpperCase());
+function text(id,v){const e=$(id);if(e.textContent!==String(v))e.textContent=v}
+function put(id,v){if(cache[id]!==v){$(id).innerHTML=v;cache[id]=v}}
+function metric(label,value,hint,unit=""){return '<div class="card metric"><div class="label">'+esc(label)+'</div><div class="metricvalue">'+esc(value)+(unit?' <span class="unit">'+esc(unit)+'</span>':'')+'</div><div class="hint">'+esc(hint)+'</div></div>'}
+const row=(a,b)=>'<div class="row"><span>'+esc(a)+'</span><strong>'+esc(b)+'</strong></div>';
+function gateHTML(g){
+ const unit=g.unit||"percent";
+ const fmt=v=>unit==="percent"?pct(v):unit==="steps"?compact(v):fixed(v,2);
+ const ratio=g.target>0?Math.max(0,Math.min(1,g.value/g.target)):(g.value>=g.target?1:0);
+ const met=g.value>=g.target;
+ const variants=Object.entries(g.variants||{});
+ return '<div class="gate"><div class="gaterow"><span>'+esc(g.group?g.group+" · ":"")+esc(g.label)+'</span><span class="gatevalue">'+esc(fmt(g.value))+' <span>/ '+esc(fmt(g.target))+(met?' ✓':'')+'</span></span></div><div class="track" role="progressbar" aria-label="'+esc(g.label)+'" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(ratio*100)+'"><div class="fill '+(met?'met':'')+'" style="width:'+(ratio*100).toFixed(1)+'%"></div></div>'+
+ (variants.length?'<details data-key="'+esc(g.key||g.label)+'"><summary>By starting position</summary><div class="variants">'+variants.map(([k,v])=>'<div class="variant"><span>'+esc(human(k.split(" / ").pop()))+'</span><span>'+esc(fmt(v))+'</span></div>').join("")+'</div></details>':'')+'</div>';
+}
+function gates(id,list){
+ const html=list.map(gateHTML).join("");
+ if(cache[id]===html)return;
+ const open=new Set([...$(id).querySelectorAll("details[open]")].map(e=>e.dataset.key));
+ put(id,html);
+ $(id).querySelectorAll("details").forEach(e=>{if(open.has(e.dataset.key))e.open=true});
+}
+const chartDefs=[{idx:4,fallback:2,color:"#8ef0c1"},{idx:5,fallback:3,color:"#8cb8ff"},{idx:1,fallback:1,color:"#c3adff"}];
+let chartState=[];
+function charts(d){
+ chartDefs.forEach((c,i)=>{
+  const pts=d.history.map(p=>({x:p[0],y:first(p[c.idx],p[c.fallback])})).filter(p=>ok(p.x)&&ok(p.y));
+  const fmt=i===2?compact:fixed;
+  text("chartval"+i,pts.length?fmt(pts[pts.length-1].y):"—");
+  const svg=$("chart"+i);
+  if(!pts.length){put("chart"+i,'<text x="170" y="80" text-anchor="middle" fill="#91a0b3" font-size="12">Waiting for history</text>');return}
+  const left=39,right=330,top=10,bottom=132;
+  const xmin=pts[0].x,xmax=pts[pts.length-1].x;
+  let ymax=Math.max(...pts.map(p=>p.y),i===2?1000:1)*1.12;
+  const X=x=>left+(xmax===xmin?.5:(x-xmin)/(xmax-xmin))*(right-left);
+  const Y=y=>bottom-y/ymax*(bottom-top);
+  const line=pts.map((p,j)=>(j?"L":"M")+X(p.x).toFixed(1)+" "+Y(p.y).toFixed(1)).join(" ");
+  let grid="";
+  for(let j=0;j<=2;j++){const y=ymax*j/2;grid+='<line x1="'+left+'" x2="'+right+'" y1="'+Y(y)+'" y2="'+Y(y)+'" stroke="#25303f" stroke-dasharray="3 4"/><text x="'+(left-7)+'" y="'+(Y(y)+4)+'" text-anchor="end" fill="#7f8da0" font-size="10">'+compact(y)+'</text>'}
+  const last=pts[pts.length-1];
+  const html='<defs><linearGradient id="grad'+i+'" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="'+c.color+'" stop-opacity=".24"/><stop offset="100%" stop-color="'+c.color+'" stop-opacity="0"/></linearGradient></defs>'+grid+
+   '<path d="'+line+' L'+X(last.x)+' '+bottom+' L'+X(pts[0].x)+' '+bottom+' Z" fill="url(#grad'+i+')"/><path d="'+line+'" fill="none" stroke="'+c.color+'" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="'+X(last.x)+'" cy="'+Y(last.y)+'" r="3" fill="'+c.color+'"/>'+
+   '<text x="'+left+'" y="153" fill="#7f8da0" font-size="10">'+compact(xmin)+'</text><text x="'+right+'" y="153" text-anchor="end" fill="#7f8da0" font-size="10">'+compact(xmax)+' steps</text><g id="cross'+i+'"></g>';
+  put("chart"+i,html);
+  chartState[i]={pts,X,Y,fmt,c};
+  if(!chartState[i].active)text("tip"+i,"");
+ });
+}
+chartDefs.forEach((c,i)=>{
+ const svg=$("chart"+i);
+ svg.addEventListener("pointermove",e=>{
+  const st=chartState[i];if(!st)return;
+  const r=svg.getBoundingClientRect(),x=(e.clientX-r.left)/r.width*340;
+  let p=st.pts[0];for(const q of st.pts)if(Math.abs(st.X(q.x)-x)<Math.abs(st.X(p.x)-x))p=q;
+  const cross=$("cross"+i);
+  if(cross)cross.innerHTML='<line x1="'+st.X(p.x)+'" x2="'+st.X(p.x)+'" y1="10" y2="132" stroke="#718096" stroke-dasharray="3 3"/><circle cx="'+st.X(p.x)+'" cy="'+st.Y(p.y)+'" r="4" fill="'+c.color+'"/>';
+  text("tip"+i,compact(p.x)+" steps · "+st.fmt(p.y));
+ });
+ svg.addEventListener("pointerleave",()=>{text("tip"+i,"");const c=$("cross"+i);if(c)c.innerHTML=""});
+});
+function badge(label,cls){$("status").className="badge "+cls;text("statusText",label)}
+function render(d){
+ const s=d.stats||{};
+ text("steps",compact(d.steps));text("exactSteps",ok(d.steps)?Number(d.steps).toLocaleString("en-US")+" steps":"");
+ text("speed",compact(d.steps_per_sec));text("stage",d.stage);text("stageName",d.stages[d.stage_idx].name);
+ put("stages",d.stages.map((st,i)=>'<div class="stage '+(i===d.stage_idx?"active":i<d.stage_idx?"done":"")+'"><div class="letter">'+(i<d.stage_idx?"✓":esc(st.id))+'</div><div><div class="name">'+esc(st.name)+'</div><div class="state">'+(i===d.stage_idx?"Current stage":i<d.stage_idx?"Completed":"Upcoming")+'</div></div></div>').join(""));
+ const final=d.stage_idx===3;
+ text("nextStage",final?"Final stage":"Next: "+d.stages[d.stage_idx+1].id+" · "+d.stages[d.stage_idx+1].name);
+ let current=[];
+ if(!final){
+  current=d.gates.length?d.gates.concat(d.extra_gates):d.legacy_gates;
+  // If this stage has no matching exported gates, show the available consistency metrics.
+  if(!current.length)current=d.all_gates;
+ }
+ gates("gates",current);
+ if(final)put("gates",'<div class="empty">The bot has reached the advanced freestyle stage.</div>');
+ else if(!current.length)put("gates",'<div class="empty">Waiting for this stage’s progress data.</div>');
+ let note="";
+ if(!final&&d.gates.length){
+  note="Share of attempts that meet each requirement. ";
+  note+=d.gates.every(g=>g.configured)?"Targets come from the training settings.":d.gates.some(g=>g.configured)?"Targets come from the training settings, or default to 70%.":"Default target: 70%.";
+ }else if(!final&&d.legacy_gates.length)note="Showing the current training requirements until the new 70% consistency stats are available.";
+ if(!final&&d.checks)note+=" All requirements must hold across "+d.checks.required+" consecutive checks ("+d.checks.passed+"/"+d.checks.required+").";
+ else if(!final&&d.stage==="B")note+=" Scoring requirements must hold across repeated checks.";
+ text("gateNote",note);
+ const other=d.all_gates.filter(g=>!current.some(c=>c.key===g.key)).map(g=>({...g,group:"Stage "+g.stage}));
+ $("otherDetails").hidden=!other.length;gates("otherGates",other);
+ const air=first(s.rolling_air_touches_per_ep,s.air_touches_per_ep);
+ const chain=first(s.rolling_avg_air_dribble_chain,s.avg_air_dribble_chain);
+ const nb=first(s.nobounce_goal_rate,s.no_bounce_dribble_goal_rate);
+ const reset=s.flip_resets_per_ep;
+ let resetHint="Share of attempts with a flip reset";
+ if(ok(reset)&&reset>0)resetHint="About 1 in "+Math.round(1/reset).toLocaleString("en-US")+" attempts";
+ else if(reset===0)resetHint="No resets detected in current stats";
+ put("metrics",
+ metric("Air touches / attempt",fixed(air,2),ok(s.rolling_air_touches_per_ep)?"Recent attempts":"Average across attempts")+
+ metric("Average air dribble",fixed(chain,2),ok(s.rolling_avg_air_dribble_chain)?"Recent attempts":"Average across attempts","touches")+
+ metric("Best air dribble",ok(d.best_air_dribble)?String(d.best_air_dribble):"—","Longest recorded chain","touches")+
+ metric("No-bounce dribble goals",pct(nb),"Attempts scored without the ball bouncing")+
+ metric("Flip reset rate",pct(reset),resetHint)+
+ metric("Best reset chain",ok(s.best_reset_chain)?String(s.best_reset_chain):"—","Most consecutive flip resets")+
+ metric("Goal placement",fixed(s.avg_goal_placement,2),"0 = low center · 1 = top corner","/ 1")+
+ metric("Average goal speed",fixed(d.goal_speed_kmh,1),"Ball speed when scoring","km/h"));
+ charts(d);
+ const tl=$("milestones"),scroll=tl.scrollTop;
+ put("milestones",d.milestones.length?d.milestones.map(m=>'<li class="event '+esc(m.kind)+'"><div class="eventtitle">'+esc(m.title)+'</div><div class="eventmeta"><span>'+esc(compact(m.step))+' steps</span><span>'+esc(m.time_et)+'</span></div>'+(m.detail?'<div class="eventdetail">'+esc(m.detail)+'</div>':'')+'</li>').join(""):'<li class="empty">No milestones recorded yet.</li>');
+ tl.scrollTop=scroll;
+ const adv=[["Musty flicks in the air","musty_air_per_m"],["Musty flicks from the ground","musty_ground_per_m"],["Double resets","multi_resets_2_per_m"],["Triple resets","multi_resets_3_per_m"],["Quad resets","multi_resets_4_per_m"],["Arsenal mustys","arsenal_mustys_per_m"],["TKO resets","tko_resets_per_m"],["Pogo chains","pogo_chains_per_m"]];
+ put("advanced",adv.filter(([,k])=>ok(s[k])).map(([l,k])=>row(l,fixed(s[k],2))).join("")||'<div class="empty">No data yet.</div>');
+ const rewards=Object.entries(d.reward_terms||{}),max=Math.max(.001,...rewards.map(([,v])=>Math.abs(v)));
+ put("rewards",rewards.map(([k,v])=>'<div class="reward"><div class="gaterow"><span>'+esc(human(k))+'</span><span class="gatevalue">'+fixed(v,2)+'</span></div><div class="track"><div class="fill" style="width:'+(Math.abs(v)/max*100).toFixed(1)+'%;background:'+(v<0?"var(--red)":"var(--blue)")+'"></div></div></div>').join(""));
+ put("session",row("Average attempt length",fixed(s.avg_episode_length_s,1)+" s")+(ok(s.total_goals)?row("Goals since trainer start",s.total_goals.toLocaleString("en-US")):""));
+ text("saved",s.latest_checkpoint?"Latest checkpoint: "+compact(Number(s.latest_checkpoint))+" steps":"Read-only training status");
+ tick();
+}
+function tick(){
+ if(!data)return;
+ const now=Date.now()/1000+offset;
+ const age=Math.max(0,Math.floor(now-data.server_time));
+ text("updated",failed?"Last updated "+age+"s ago":"Updated "+age+"s ago");
+ const h=Math.max(0,(now-data.spend.start)/3600);
+ text("spend","$"+ (h*data.spend.hourly).toFixed(2));
+ text("hours",h.toFixed(2)+" hours");
+ let alert="";
+ if(failed){badge("Reconnecting","warn");alert="Can’t reach the status server. Showing the last data received and retrying automatically."}
+ else if(!data.running){badge("Training down","down");alert="Training is stopped or restarting. This page will update automatically when it resumes."}
+ else if(data.stale||now-data.data_time>120){badge("Data delayed","warn");alert="The trainer is running, but its training data hasn’t changed recently."}
+ else badge("Training live","");
+ $("alert").textContent=alert;$("alert").style.display=alert?"block":"none";
+}
+async function poll(){
+ if(fetching)return;fetching=true;
+ const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
+ try{
+  const r=await fetch("/api/status",{cache:"no-store",signal:controller.signal});
+  if(!r.ok)throw new Error("HTTP "+r.status);
+  const d=await r.json();
+  if(!ok(d.server_time))throw new Error("Invalid status");
+  data=d;offset=d.server_time-Date.now()/1000;failed=false;received=Date.now();render(d);
+ }catch(e){
+  failed=true;
+  if(data)tick();else{badge("Reconnecting","warn");text("updated","Retrying automatically");$("alert").textContent="Can’t reach the status server. Retrying automatically.";$("alert").style.display="block"}
+ }finally{clearTimeout(timeout);fetching=false}
+}
+poll();setInterval(()=>{if(!document.hidden)poll()},4000);setInterval(tick,1000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll()});
+})();
+</script>
+
+</body>
+</html>
